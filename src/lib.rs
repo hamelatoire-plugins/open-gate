@@ -1,0 +1,465 @@
+use nice_plug::prelude::*;
+use nice_plug_egui::EguiEditorState;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+pub mod dsp;
+mod editor;
+
+use dsp::{Gate, Settings, HPF_OFF_HZ, LPF_OFF_HZ, MAX_CHANNELS, MAX_LOOKAHEAD_MS, RANGE_MIN_DB};
+
+/// The display's history is made of columns, this many per second.
+pub const COLUMNS_PER_SECOND: f32 = 200.0;
+/// How many columns the history keeps: a little more than the widest display shows.
+pub const HISTORY_COLUMNS: usize = 2048;
+/// Columns the audio thread can hold while the editor has the history locked.
+const PENDING_COLUMNS: usize = 512;
+
+/// A slice of time on the display.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Column {
+    /// The highest input sample, as a gain, delayed by the lookahead like the output.
+    pub input: f32,
+    /// The highest output sample.
+    pub output: f32,
+    /// The lowest gain applied, in dB.
+    pub gain_db: f32,
+    /// The highest key level, in dBFS.
+    pub key_db: f32,
+    pub open: bool,
+}
+
+/// A ring of columns, oldest overwritten first.
+pub struct History {
+    pub columns: Vec<Column>,
+    /// Where the next column goes.
+    pub next: usize,
+    /// How many columns were ever written, so the editor knows how many are new.
+    pub written: u64,
+}
+
+/// What the audio thread hands to the editor.
+pub struct Shared {
+    /// The audio thread only ever `try_lock`s this.
+    pub history: Mutex<History>,
+    pub open: AtomicBool,
+    pub gain_db: AtomicF32,
+    pub latency: AtomicU32,
+    pub sample_rate: AtomicF32,
+}
+
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    #[id = "gate"]
+    #[name = "Gate"]
+    Gate,
+    #[id = "expander"]
+    #[name = "Expander"]
+    Expander,
+}
+
+#[derive(Params)]
+pub struct GateParams {
+    #[id = "mode"]
+    pub mode: EnumParam<Mode>,
+
+    /// The gate opens when the key rises to this level.
+    #[id = "threshold"]
+    pub threshold: FloatParam,
+
+    /// How far below the threshold the gate closes again.
+    #[id = "hysteresis"]
+    pub hysteresis: FloatParam,
+
+    /// How far a closed gate turns the signal down.
+    #[id = "range"]
+    pub range: FloatParam,
+
+    /// The expander's ratio.
+    #[id = "ratio"]
+    pub ratio: FloatParam,
+
+    #[id = "attack"]
+    pub attack: FloatParam,
+
+    #[id = "hold"]
+    pub hold: FloatParam,
+
+    #[id = "release"]
+    pub release: FloatParam,
+
+    #[id = "lookahead"]
+    pub lookahead: FloatParam,
+
+    /// Listen to the sidechain input instead of the main input.
+    #[id = "external"]
+    pub external: BoolParam,
+
+    #[id = "sc_hpf"]
+    pub sc_hpf: FloatParam,
+
+    #[id = "sc_lpf"]
+    pub sc_lpf: FloatParam,
+
+    /// Output the filtered key instead of the gated audio.
+    #[id = "listen"]
+    pub listen: BoolParam,
+
+    /// Duck instead of gate.
+    #[id = "flip"]
+    pub flip: BoolParam,
+
+    #[id = "link"]
+    pub link: FloatParam,
+}
+
+fn format_range(db: f32) -> String {
+    if db <= RANGE_MIN_DB {
+        "-inf dB".to_owned()
+    } else {
+        format!("{db:.1} dB")
+    }
+}
+
+fn format_hz(off: f32) -> Arc<dyn Fn(f32) -> String + Send + Sync> {
+    Arc::new(move |hz| {
+        if hz == off {
+            "Off".to_owned()
+        } else if hz >= 1000.0 {
+            format!("{:.2} kHz", hz / 1000.0)
+        } else {
+            format!("{hz:.0} Hz")
+        }
+    })
+}
+
+fn format_ms(ms: f32) -> String {
+    if ms < 10.0 {
+        format!("{ms:.2} ms")
+    } else if ms < 100.0 {
+        format!("{ms:.1} ms")
+    } else {
+        format!("{ms:.0} ms")
+    }
+}
+
+fn time(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
+    FloatParam::new(
+        name,
+        default,
+        FloatRange::Skewed { min, max, factor: FloatRange::skew_factor(-2.0) },
+    )
+    .with_value_to_string(Arc::new(format_ms))
+    .with_string_to_value(Arc::new(|s| s.trim().trim_end_matches("ms").trim().parse().ok()))
+}
+
+impl Default for GateParams {
+    fn default() -> Self {
+        Self {
+            mode: EnumParam::new("Mode", Mode::Gate),
+            threshold: FloatParam::new("Threshold", -40.0, FloatRange::Linear { min: -80.0, max: 0.0 })
+                .with_step_size(0.1)
+                .with_unit(" dB"),
+            hysteresis: FloatParam::new("Hysteresis", 6.0, FloatRange::Linear { min: 0.0, max: 24.0 })
+                .with_step_size(0.1)
+                .with_unit(" dB"),
+            range: FloatParam::new(
+                "Range",
+                RANGE_MIN_DB,
+                FloatRange::Skewed { min: RANGE_MIN_DB, max: 0.0, factor: FloatRange::skew_factor(1.0) },
+            )
+            .with_step_size(0.1)
+            .with_value_to_string(Arc::new(format_range)),
+            ratio: FloatParam::new(
+                "Ratio",
+                2.0,
+                FloatRange::Skewed { min: 1.0, max: 20.0, factor: FloatRange::skew_factor(-1.5) },
+            )
+            .with_step_size(0.01)
+            .with_value_to_string(Arc::new(|r| format!("1:{r:.2}"))),
+            attack: time("Attack", 1.0, 0.0, 100.0),
+            hold: time("Hold", 20.0, 0.0, 1000.0),
+            release: time("Release", 100.0, 1.0, 2000.0),
+            lookahead: FloatParam::new("Lookahead", 0.0, FloatRange::Linear { min: 0.0, max: MAX_LOOKAHEAD_MS })
+                .with_step_size(0.1)
+                .with_unit(" ms"),
+            external: BoolParam::new("External Sidechain", false),
+            sc_hpf: FloatParam::new(
+                "Sidechain High-Pass",
+                HPF_OFF_HZ,
+                FloatRange::Skewed { min: HPF_OFF_HZ, max: 4000.0, factor: FloatRange::skew_factor(-2.0) },
+            )
+            .with_step_size(1.0)
+            .with_value_to_string(format_hz(HPF_OFF_HZ)),
+            sc_lpf: FloatParam::new(
+                "Sidechain Low-Pass",
+                LPF_OFF_HZ,
+                FloatRange::Skewed { min: 200.0, max: LPF_OFF_HZ, factor: FloatRange::skew_factor(-2.0) },
+            )
+            .with_step_size(1.0)
+            .with_value_to_string(format_hz(LPF_OFF_HZ)),
+            listen: BoolParam::new("Listen to Sidechain", false),
+            flip: BoolParam::new("Flip", false),
+            link: FloatParam::new("Stereo Link", 1.0, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_unit(" %")
+                .with_value_to_string(formatters::v2s_f32_percentage(0))
+                .with_string_to_value(formatters::s2v_f32_percentage()),
+        }
+    }
+}
+
+impl GateParams {
+    /// The parameters as the gate takes them.
+    pub fn settings(&self) -> Settings {
+        Settings {
+            mode: match self.mode.value() {
+                Mode::Gate => dsp::Mode::Gate,
+                Mode::Expander => dsp::Mode::Expander,
+            },
+            threshold_db: self.threshold.value(),
+            hysteresis_db: self.hysteresis.value(),
+            range_db: self.range.value(),
+            ratio: self.ratio.value(),
+            attack_ms: self.attack.value(),
+            hold_ms: self.hold.value(),
+            release_ms: self.release.value(),
+            lookahead_ms: self.lookahead.value(),
+            hpf_hz: self.sc_hpf.value(),
+            lpf_hz: self.sc_lpf.value(),
+            link: self.link.value(),
+            flip: self.flip.value(),
+            listen: self.listen.value(),
+        }
+    }
+}
+
+pub struct GatePlugin {
+    params: Arc<GateParams>,
+    shared: Arc<Shared>,
+    editor_state: Arc<EguiEditorState>,
+
+    /// Created in `activate()`, once the sample rate is known.
+    gate: Option<Gate>,
+    column_len: usize,
+    /// The column being filled, and how many samples it has.
+    column: Column,
+    column_filled: usize,
+    /// Columns waiting for the editor to let go of the history.
+    pending: Vec<Column>,
+}
+
+impl Default for GatePlugin {
+    fn default() -> Self {
+        Self {
+            params: Arc::new(GateParams::default()),
+            shared: Arc::new(Shared {
+                history: Mutex::new(History {
+                    columns: vec![Column::default(); HISTORY_COLUMNS],
+                    next: 0,
+                    written: 0,
+                }),
+                open: AtomicBool::new(false),
+                gain_db: AtomicF32::new(0.0),
+                latency: AtomicU32::new(0),
+                sample_rate: AtomicF32::new(48_000.0),
+            }),
+            editor_state: editor::default_state(),
+            gate: None,
+            column_len: 240,
+            column: Column::default(),
+            column_filled: 0,
+            pending: Vec::with_capacity(PENDING_COLUMNS),
+        }
+    }
+}
+
+impl GatePlugin {
+    fn new_column(&mut self) -> Column {
+        Column { input: 0.0, output: 0.0, gain_db: 0.0, key_db: -200.0, open: false }
+    }
+
+    /// Hands the pending columns to the editor, unless it's reading them right now.
+    fn publish(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        if let Ok(mut history) = self.shared.history.try_lock() {
+            for column in self.pending.drain(..) {
+                let next = history.next;
+                history.columns[next] = column;
+                history.next = (next + 1) % HISTORY_COLUMNS;
+                history.written += 1;
+            }
+        }
+    }
+}
+
+impl Plugin for GatePlugin {
+    const NAME: &'static str = "Open Gate";
+    const VENDOR: &'static str = "hamelatoire";
+    const URL: &'static str = "https://github.com/hamelatoire-plugins/open-gate";
+    const EMAIL: &'static str = "";
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[
+        AudioIOLayout {
+            main_input_channels: NonZeroU32::new(2),
+            main_output_channels: NonZeroU32::new(2),
+            aux_input_ports: &[new_nonzero_u32(2)],
+            names: PortNames {
+                layout: Some("Stereo"),
+                main_input: None,
+                main_output: None,
+                aux_inputs: &["Sidechain"],
+                aux_outputs: &[],
+            },
+            ..AudioIOLayout::const_default()
+        },
+        AudioIOLayout {
+            main_input_channels: NonZeroU32::new(1),
+            main_output_channels: NonZeroU32::new(1),
+            aux_input_ports: &[new_nonzero_u32(1)],
+            names: PortNames {
+                layout: Some("Mono"),
+                main_input: None,
+                main_output: None,
+                aux_inputs: &["Sidechain"],
+                aux_outputs: &[],
+            },
+            ..AudioIOLayout::const_default()
+        },
+    ];
+
+    type Editor = editor::Editor;
+    type SysExMessage = ();
+    type BackgroundTask = ();
+
+    fn params(&self) -> Arc<dyn Params> {
+        self.params.clone()
+    }
+
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
+        editor::create(self.editor_state.clone(), self.params.clone(), self.shared.clone())
+    }
+
+    fn activate(
+        &mut self,
+        _audio_io_layout: &AudioIOLayout,
+        buffer_config: &BufferConfig,
+        context: &mut impl ActivateContext<Self>,
+    ) -> bool {
+        let sample_rate = buffer_config.sample_rate;
+        let mut gate = Gate::new(sample_rate);
+        gate.set(&self.params.settings());
+        gate.reset();
+        context.set_latency_samples(gate.latency() as u32);
+        self.shared.latency.store(gate.latency() as u32, Ordering::Relaxed);
+        self.shared.sample_rate.store(sample_rate, Ordering::Relaxed);
+        self.gate = Some(gate);
+        self.column_len = (sample_rate / COLUMNS_PER_SECOND).round().max(1.0) as usize;
+        self.column = self.new_column();
+        self.column_filled = 0;
+        true
+    }
+
+    fn reset(&mut self) {
+        if let Some(gate) = self.gate.as_mut() {
+            gate.reset();
+        }
+        self.pending.clear();
+    }
+
+    fn process(
+        &mut self,
+        buffer: &mut Buffer,
+        aux: &mut AuxiliaryBuffers,
+        context: &mut impl ProcessContext<Self>,
+    ) -> ProcessStatus {
+        let Some(mut gate) = self.gate.take() else {
+            return ProcessStatus::Normal;
+        };
+        let settings = self.params.settings();
+        let latency = gate.latency();
+        gate.set(&settings);
+        if gate.latency() != latency {
+            context.set_latency_samples(gate.latency() as u32);
+            self.shared.latency.store(gate.latency() as u32, Ordering::Relaxed);
+        }
+
+        let external = self.params.external.value();
+        let sidechain = aux.inputs.first().map(|b| b.as_slice_immutable());
+        let sidechain = sidechain.filter(|channels| external && !channels.is_empty());
+        let drawing = self.editor_state.is_open();
+        let mut frame = None;
+
+        let channels = buffer.channels().min(MAX_CHANNELS);
+        let samples = buffer.as_slice();
+        for i in 0..samples.first().map_or(0, |c| c.len()) {
+            let mut audio = [0.0; MAX_CHANNELS];
+            for (c, sample) in audio.iter_mut().enumerate().take(channels) {
+                *sample = samples[c][i];
+            }
+            let mut key = audio;
+            if let Some(sc) = sidechain {
+                for (c, sample) in key.iter_mut().enumerate().take(channels) {
+                    *sample = sc[c.min(sc.len() - 1)][i];
+                }
+            }
+            let f = gate.process(&mut audio[..channels], &key[..channels]);
+            for (c, &sample) in audio.iter().enumerate().take(channels) {
+                samples[c][i] = sample;
+            }
+            frame = Some(f);
+
+            if drawing {
+                let column = &mut self.column;
+                column.input = column.input.max(f.input);
+                column.output = column.output.max(f.output);
+                column.gain_db = if self.column_filled == 0 { f.gain_db } else { column.gain_db.min(f.gain_db) };
+                column.key_db = column.key_db.max(f.key_db);
+                column.open |= f.open;
+                self.column_filled += 1;
+                if self.column_filled >= self.column_len {
+                    if self.pending.len() < PENDING_COLUMNS {
+                        self.pending.push(self.column);
+                    }
+                    self.column = self.new_column();
+                    self.column_filled = 0;
+                }
+            }
+        }
+        if let Some(f) = frame {
+            self.shared.open.store(f.open, Ordering::Relaxed);
+            self.shared.gain_db.store(f.gain_db, Ordering::Relaxed);
+        }
+        if drawing {
+            self.publish();
+        }
+        self.gate = Some(gate);
+        ProcessStatus::Normal
+    }
+}
+
+impl ClapPlugin for GatePlugin {
+    const CLAP_ID: &'static str = "com.hamelatoire.gate";
+    const CLAP_DESCRIPTION: Option<&'static str> =
+        Some("A noise gate and downward expander with sidechain, hold and lookahead");
+    const CLAP_MANUAL_URL: Option<&'static str> = None;
+    const CLAP_SUPPORT_URL: Option<&'static str> = None;
+    const CLAP_FEATURES: &'static [ClapFeature] = &[
+        ClapFeature::AudioEffect,
+        ClapFeature::Gate,
+        ClapFeature::Expander,
+        ClapFeature::Mono,
+        ClapFeature::Stereo,
+    ];
+}
+
+impl Vst3Plugin for GatePlugin {
+    const VST3_CLASS_ID: [u8; 16] = *b"HamelatoireGate1";
+    const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] =
+        &[Vst3SubCategory::Fx, Vst3SubCategory::Dynamics];
+}
+
+nice_export_clap!(GatePlugin);
+nice_export_vst3!(GatePlugin);
