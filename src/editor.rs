@@ -20,6 +20,8 @@ const ENVELOPE: Color32 = Color32::from_rgb(255, 196, 70);
 const OPEN: Color32 = Color32::from_rgb(90, 200, 120);
 const CLOSED: Color32 = Color32::from_rgb(200, 70, 60);
 const THRESHOLD: Color32 = Color32::from_rgb(235, 120, 90);
+/// The simple view's note about hidden controls that are changed.
+const WARNING: Color32 = Color32::from_rgb(240, 130, 70);
 
 /// The waveform's dB scale runs from this at the centre line to 0 dBFS at the edges.
 const WAVE_FLOOR_DB: f32 = -60.0;
@@ -121,33 +123,49 @@ impl NiceEguiApp for GateEditor {
             .min_size(Vec2::new(MIN_SIZE.width, MIN_SIZE.height))
             .show(ui, |ui| {
                 egui::Frame::default().inner_margin(10.0).show(ui, |ui| {
-                    top_bar(ui, setter, params, &mut self.paused);
+                    let advanced = params.advanced_view.load(Ordering::Relaxed);
+                    top_bar(ui, setter, params, &mut self.paused, advanced);
                     ui.add_space(6.0);
                     let expander = params.mode.value() == Mode::Expander;
-                    knob_row(
-                        ui,
-                        setter,
-                        &[
-                            (&params.threshold, "THRESHOLD", true),
-                            (&params.hysteresis, "HYSTERESIS", !expander),
-                            (&params.range, "RANGE", true),
-                            (&params.ratio, "RATIO", expander),
-                            (&params.lookahead, "LOOKAHEAD", true),
-                        ],
-                    );
-                    ui.add_space(6.0);
-                    knob_row(
-                        ui,
-                        setter,
-                        &[
-                            (&params.attack, "ATTACK", true),
-                            (&params.hold, "HOLD", true),
-                            (&params.release, "RELEASE", true),
-                            (&params.sc_hpf, "SC HPF", true),
-                            (&params.sc_lpf, "SC LPF", true),
-                            (&params.link, "LINK", true),
-                        ],
-                    );
+                    if advanced {
+                        knob_row(
+                            ui,
+                            setter,
+                            &[
+                                (&params.threshold, "THRESHOLD", true),
+                                (&params.hysteresis, "HYSTERESIS", !expander),
+                                (&params.range, "RANGE", true),
+                                (&params.ratio, "RATIO", expander),
+                                (&params.lookahead, "LOOKAHEAD", true),
+                            ],
+                        );
+                        ui.add_space(6.0);
+                        knob_row(
+                            ui,
+                            setter,
+                            &[
+                                (&params.attack, "ATTACK", true),
+                                (&params.hold, "HOLD", true),
+                                (&params.release, "RELEASE", true),
+                                (&params.sc_hpf, "SC HPF", true),
+                                (&params.sc_lpf, "SC LPF", true),
+                                (&params.link, "LINK", true),
+                            ],
+                        );
+                    } else {
+                        // One row of knobs, so the waveform gets the other row's height.
+                        knob_row(
+                            ui,
+                            setter,
+                            &[
+                                (&params.threshold, "THRESHOLD", true),
+                                (&params.range, "RANGE", true),
+                                (&params.ratio, "RATIO", expander),
+                                (&params.attack, "ATTACK", true),
+                                (&params.release, "RELEASE", true),
+                            ],
+                        );
+                    }
                     ui.add_space(8.0);
 
                     let full = ui.available_rect_before_wrap();
@@ -176,10 +194,23 @@ fn toggle(ui: &mut egui::Ui, setter: &ParamSetter, param: &BoolParam, label: &st
     }
 }
 
-fn top_bar(ui: &mut egui::Ui, setter: &ParamSetter, params: &GateParams, paused: &mut bool) {
+fn top_bar(ui: &mut egui::Ui, setter: &ParamSetter, params: &GateParams, paused: &mut bool, advanced: bool) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("OPEN GATE").size(17.0).strong().color(Color32::from_gray(225)));
         ui.add_space(16.0);
+        for (text, value, hover) in [
+            ("SIMPLE", false, "The main controls only. The hidden ones keep working as set"),
+            ("ADVANCED", true, "Every control: hysteresis, hold, lookahead, flip, stereo link and the sidechain"),
+        ] {
+            if ui
+                .add_sized([84.0, 22.0], egui::Button::selectable(advanced == value, text))
+                .on_hover_text(hover)
+                .clicked()
+            {
+                params.advanced_view.store(value, Ordering::Relaxed);
+            }
+        }
+        ui.separator();
         let mode = params.mode.value();
         for option in [Mode::Gate, Mode::Expander] {
             let name = Mode::variants()[option.to_index()];
@@ -187,31 +218,33 @@ fn top_bar(ui: &mut egui::Ui, setter: &ParamSetter, params: &GateParams, paused:
                 set(setter, &params.mode, option);
             }
         }
-        ui.separator();
-        toggle(
-            ui,
-            setter,
-            &params.flip,
-            "Flip",
-            "Ducks instead: turns the signal down by the range while the key is above the threshold",
-        );
-        ui.separator();
-        ui.label(RichText::new("Sidechain").color(LABEL));
-        toggle(
-            ui,
-            setter,
-            &params.external,
-            "External",
-            "Listens to the sidechain input instead of the track itself. Route a signal to the \
-             plugin's sidechain input in the host.",
-        );
-        toggle(
-            ui,
-            setter,
-            &params.listen,
-            "🎧 Listen",
-            "Plays the filtered key signal, to set the sidechain filters by ear",
-        );
+        if advanced {
+            ui.separator();
+            toggle(
+                ui,
+                setter,
+                &params.flip,
+                "Flip",
+                "Ducks instead: turns the signal down by the range while the key is above the threshold",
+            );
+            ui.separator();
+            ui.label(RichText::new("Sidechain").color(LABEL));
+            toggle(
+                ui,
+                setter,
+                &params.external,
+                "External",
+                "Listens to the sidechain input instead of the track itself. Route a signal to the \
+                 plugin's sidechain input in the host.",
+            );
+            toggle(
+                ui,
+                setter,
+                &params.listen,
+                "🎧 Listen",
+                "Plays the filtered key signal, to set the sidechain filters by ear",
+            );
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .selectable_label(*paused, if *paused { "▶ Resume" } else { "⏸ Pause" })
@@ -219,6 +252,20 @@ fn top_bar(ui: &mut egui::Ui, setter: &ParamSetter, params: &GateParams, paused:
                 .clicked()
             {
                 *paused = !*paused;
+            }
+            // In the simple view, name the hidden controls that are shaping the sound.
+            let hidden = if advanced { Vec::new() } else { params.hidden_changes() };
+            if !hidden.is_empty() {
+                ui.add_space(8.0);
+                let text = format!("Also set in Advanced: {}", hidden.join(", "));
+                let label = egui::Label::new(RichText::new(text).size(12.0).color(WARNING)).truncate().sense(Sense::click());
+                if ui
+                    .add(label)
+                    .on_hover_text("These controls are hidden here but still shape the sound. Click to show them")
+                    .clicked()
+                {
+                    params.advanced_view.store(true, Ordering::Relaxed);
+                }
             }
         });
     });
