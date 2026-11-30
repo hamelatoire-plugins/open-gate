@@ -60,6 +60,11 @@ pub enum Mode {
 
 #[derive(Params)]
 pub struct GateParams {
+    /// Whether the editor shows every control or only the main ones (ADR 0012). Saved with
+    /// the session but not a parameter: it changes nothing in the sound.
+    #[persist = "advanced_view"]
+    pub advanced_view: Arc<AtomicBool>,
+
     #[id = "mode"]
     pub mode: EnumParam<Mode>,
 
@@ -156,6 +161,7 @@ fn time(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
 impl Default for GateParams {
     fn default() -> Self {
         Self {
+            advanced_view: Arc::new(AtomicBool::new(false)),
             mode: EnumParam::new("Mode", Mode::Gate),
             threshold: FloatParam::new("Threshold", -40.0, FloatRange::Linear { min: -80.0, max: 0.0 })
                 .with_step_size(0.1)
@@ -209,6 +215,30 @@ impl Default for GateParams {
 }
 
 impl GateParams {
+    /// The names of the controls only the advanced view shows that are away from their
+    /// defaults, so the simple view can say that something it hides is shaping the sound.
+    /// Hysteresis only counts in Gate mode, since the expander doesn't use it.
+    pub fn hidden_changes(&self) -> Vec<&'static str> {
+        fn changed<P: Param>(param: &P) -> bool {
+            param.unmodulated_normalized_value() != param.default_normalized_value()
+        }
+        let gate = self.mode.value() == Mode::Gate;
+        [
+            ("Hysteresis", gate && changed(&self.hysteresis)),
+            ("Hold", changed(&self.hold)),
+            ("Lookahead", changed(&self.lookahead)),
+            ("External", changed(&self.external)),
+            ("SC HPF", changed(&self.sc_hpf)),
+            ("SC LPF", changed(&self.sc_lpf)),
+            ("Listen", changed(&self.listen)),
+            ("Flip", changed(&self.flip)),
+            ("Link", changed(&self.link)),
+        ]
+        .into_iter()
+        .filter_map(|(name, changed)| changed.then_some(name))
+        .collect()
+    }
+
     /// The parameters as the gate takes them.
     pub fn settings(&self) -> Settings {
         Settings {
@@ -463,3 +493,43 @@ impl Vst3Plugin for GatePlugin {
 
 nice_export_clap!(GatePlugin);
 nice_export_vst3!(GatePlugin);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sets a parameter the way a host does.
+    fn set_plain<P: Param>(param: &P, value: P::Plain) {
+        // SAFETY: the parameter outlives the call, and nothing else reads it meanwhile.
+        unsafe { param.as_ptr()._internal_set_normalized_value(param.preview_normalized(value)) };
+    }
+
+    #[test]
+    fn simple_view_flags_hidden_controls_that_shape_the_sound() {
+        let params = GateParams::default();
+        assert!(params.hidden_changes().is_empty());
+        set_plain(&params.hold, 200.0);
+        set_plain(&params.lookahead, 5.0);
+        assert_eq!(params.hidden_changes(), ["Hold", "Lookahead"]);
+        // Hysteresis means nothing to the expander.
+        set_plain(&params.hysteresis, 12.0);
+        assert_eq!(params.hidden_changes(), ["Hysteresis", "Hold", "Lookahead"]);
+        set_plain(&params.mode, Mode::Expander);
+        assert_eq!(params.hidden_changes(), ["Hold", "Lookahead"]);
+        // Controls the simple view shows don't count.
+        set_plain(&params.threshold, -30.0);
+        set_plain(&params.ratio, 4.0);
+        assert_eq!(params.hidden_changes().len(), 2);
+    }
+
+    #[test]
+    fn the_view_is_saved_with_the_session() {
+        let params = GateParams::default();
+        params.advanced_view.store(true, Ordering::Relaxed);
+        let saved = params.serialize_fields();
+        let loaded = GateParams::default();
+        assert!(!loaded.advanced_view.load(Ordering::Relaxed));
+        loaded.deserialize_fields(&saved);
+        assert!(loaded.advanced_view.load(Ordering::Relaxed));
+    }
+}

@@ -3,7 +3,16 @@
 A free noise gate and downward expander plugin, in VST3 and CLAP formats (plus Audio Unit on
 macOS), written in Rust with [nice-plug](https://codeberg.org/RustAudio/nice-plug) and egui.
 
-<img src="docs/screenshots/plugin-gate.png" alt="Open Gate in Gate mode: drum hits open the gate, the noise between them is cut, with the open and close thresholds and the gain envelope over the waveform" width="720">
+<img src="docs/screenshots/simple.png" alt="Open Gate's simple view in Gate mode: drum hits open the gate and the noise between them is cut, with one row of knobs (threshold, range, ratio, attack, release), the open and close thresholds and the gain envelope over the waveform" width="720">
+
+- **Simple and advanced views.** The simple view shows the mode and the five knobs most
+  sounds need: Threshold, Range, Ratio, Attack and Release. The advanced view adds Hysteresis,
+  Hold, Lookahead, the sidechain filters, Stereo Link, Flip and the sidechain switches. Hidden
+  controls keep working, and the simple view names any that are changed, so nothing shapes the
+  sound out of sight. The view is saved with the session.
+
+<img src="docs/screenshots/advanced.png" alt="Open Gate's advanced view: two rows of knobs adding hysteresis, lookahead, hold, the sidechain high-pass and low-pass filters and stereo link, and the Flip, External and Listen switches" width="720">
+
 
 - **Gate** or **Expander** mode. The gate opens at the **Threshold** and closes again only
   below the close threshold, set by **Hysteresis** (0 to 24 dB under it), so it doesn't chatter
