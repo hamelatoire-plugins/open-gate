@@ -23,7 +23,7 @@ Check changes to the editor in a host or the standalone, since the tests only co
 
 - **Real-time safe `process`:** `Gate::new` allocates the delay lines for the longest lookahead, and nothing on the audio thread allocates after that. The editor's history is only ever `try_lock`ed there. `assert_process_allocs` fails debug builds that allocate in `process`, so test with a debug build after touching that path.
 - **Latency follows Lookahead:** whenever the lookahead in samples changes, `process` calls `set_latency_samples` (ADR 0005). Keep that if the delay changes in any other way.
-- **Saved identities are permanent:** hosts save the parameter `#[id]`s, the `Mode` variant `#[id]`s, the `advanced_view` persist key (ADR 0012), `CLAP_ID`, `VST3_CLASS_ID`, the AU's manufacturer and subtype codes (`Hmlt`, `Gate`) in `au/CMakeLists.txt` (ADR 0011) and the installer's `AppId` (ADR 0010). Renaming one breaks every saved session or install, so add new ones beside the old ones.
+- **Saved identities are permanent:** hosts save the parameter `#[id]`s, the `Mode` variant `#[id]`s, the `advanced_view` persist key (ADR 0012), `CLAP_ID`, `VST3_CLASS_ID`, the AU's manufacturer and subtype codes (`Hmlt`, `Gate`) in `au/CMakeLists.txt` (ADR 0011), the installer's `AppId` (ADR 0010) and the macOS package identifiers (ADR 0014). Renaming one breaks every saved session or install, so add new ones beside the old ones.
 - **GPL-3.0-or-later:** the project's licence (ADR 0002). A new dependency needs a GPL-compatible licence.
 
 ## Pull requests
