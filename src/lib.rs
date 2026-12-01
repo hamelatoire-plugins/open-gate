@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 pub mod dsp;
 mod editor;
+pub mod presets;
 
 use dsp::{Gate, Settings, HPF_OFF_HZ, LPF_OFF_HZ, MAX_CHANNELS, MAX_LOOKAHEAD_MS, RANGE_MIN_DB};
 
@@ -520,6 +521,78 @@ mod tests {
         set_plain(&params.threshold, -30.0);
         set_plain(&params.ratio, 4.0);
         assert_eq!(params.hidden_changes().len(), 2);
+    }
+
+    /// Sets every parameter a preset sets, the way a host does.
+    fn load(params: &GateParams, preset: &presets::Preset) {
+        for (id, ptr, _) in params.param_map() {
+            // SAFETY: the parameters outlive the call, and nothing else reads them meanwhile.
+            unsafe {
+                if let Some(t) = preset.target(&id, ptr) {
+                    ptr._internal_set_normalized_value(t);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nan_free_through_every_preset() {
+        for preset in &presets::PRESETS {
+            let params = GateParams::default();
+            load(&params, preset);
+            let mut gate = Gate::new(48_000.0);
+            gate.set(&params.settings());
+            gate.reset();
+            let (mut lowest, mut highest) = (0.0f32, f32::NEG_INFINITY);
+            // A loud tone and silence in turns, so every preset both opens and closes.
+            for i in 0..96_000 {
+                let burst = if (i / 12_000) % 2 == 0 { 1.0 } else { 0.0 };
+                let x = burst * (i as f32 * 0.03).sin();
+                let mut audio = [x, -0.5 * x];
+                let frame = gate.process(&mut audio, &[x, -0.5 * x]);
+                assert!(audio.iter().all(|v| v.is_finite()), "{}: {audio:?} at {i}", preset.name);
+                lowest = lowest.min(frame.gain_db);
+                highest = highest.max(frame.gain_db);
+            }
+            assert!(lowest < -6.0, "{} never turns down: {lowest} dB", preset.name);
+            assert!(highest > -0.5, "{} never opens: {highest} dB", preset.name);
+        }
+    }
+
+    #[test]
+    fn presets_name_real_parameters_in_range() {
+        let params = GateParams::default();
+        let map = params.param_map();
+        let names: Vec<_> = presets::PRESETS.iter().map(|p| p.name).collect();
+        let unique: std::collections::BTreeSet<_> = names.iter().collect();
+        assert_eq!(names.len(), unique.len(), "{names:?}");
+        for preset in &presets::PRESETS {
+            for &(id, plain) in preset.values {
+                assert!(!presets::KEPT.contains(&id), "{}: sets kept {id}", preset.name);
+                let (_, ptr, _) = map
+                    .iter()
+                    .find(|(i, _, _)| i == id)
+                    .unwrap_or_else(|| panic!("{}: no parameter {id}", preset.name));
+                let back = unsafe { ptr.preview_plain(ptr.preview_normalized(plain)) };
+                assert!((back - plain).abs() <= plain.abs() * 1e-3 + 1e-3, "{}: {id} = {plain} comes back as {back}", preset.name);
+            }
+        }
+    }
+
+    #[test]
+    fn an_applied_preset_is_recognised_until_a_knob_moves() {
+        let params = GateParams::default();
+        assert!(presets::current(&params).is_none());
+        for preset in &presets::PRESETS {
+            load(&params, preset);
+            assert_eq!(presets::current(&params).map(|p| p.name), Some(preset.name));
+            // The kept controls don't count.
+            set_plain(&params.external, true);
+            set_plain(&params.listen, true);
+            assert_eq!(presets::current(&params).map(|p| p.name), Some(preset.name));
+        }
+        set_plain(&params.threshold, -33.3);
+        assert!(presets::current(&params).is_none());
     }
 
     #[test]

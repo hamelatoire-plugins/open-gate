@@ -1,12 +1,13 @@
 # Open Gate
 
-A noise gate and downward expander plugin (VST3 and CLAP, plus an Audio Unit on macOS) in Rust, built with nice-plug and egui, with a sidechain input, hysteresis, hold, lookahead and a ducking (Flip) mode. `README.md` covers the features, how to build it and the release process. `docs/adr/` records why things are the way they are: read the ADR before changing what it covers. An ADR marked `proposed` isn't built on `main`.
+A noise gate and downward expander plugin (VST3 and CLAP, plus an Audio Unit on macOS) in Rust, built with nice-plug and egui, with a sidechain input, hysteresis, hold, lookahead, a ducking (Flip) mode and factory presets. `README.md` covers the features, how to build it and the release process. `docs/adr/` records why things are the way they are: read the ADR before changing what it covers. An ADR marked `proposed` isn't built on `main`.
 
 ## Layout
 
 - `src/dsp.rs`: the gate itself, free of the plugin framework, and its tests.
 - `src/lib.rs`: parameters, audio layouts with the sidechain bus, latency reporting, and the history the editor draws.
 - `src/editor.rs`: the egui window: knobs, the scrolling waveform with thresholds and gain envelope, the open/closed light, and the simple and advanced views (ADR 0012). A new control goes in one view or the other; an advanced-only one also goes in `GateParams::hidden_changes`.
+- `src/presets.rs`: the factory presets and the menu's logic (ADR 0013). A new parameter goes back to its default when a preset is applied; give it a value in the presets that need one, or add it to `KEPT` if presets should leave it alone.
 
 ## Commands
 

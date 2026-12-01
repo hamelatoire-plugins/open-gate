@@ -14,6 +14,10 @@ macOS), written in Rust with [nice-plug](https://codeberg.org/RustAudio/nice-plu
 <img src="docs/screenshots/advanced.png" alt="Open Gate's advanced view: two rows of knobs adding hysteresis, lookahead, hold, the sidechain high-pass and low-pass filters and stereo link, and the Flip, External and Listen switches" width="720">
 
 
+- **Factory presets** in the header, in both views: Tight Kick, Snare with Room, Tom Bleed
+  Cleanup, Vocal Noise Floor, Gentle Expander, Guitar Amp Hiss, Gated Reverb Chop and Duck
+  Under Kick. A preset sets every control except External and Listen, goes through the host so
+  it can be undone, and the menu shows "Custom" once you move a knob.
 - **Gate** or **Expander** mode. The gate opens at the **Threshold** and closes again only
   below the close threshold, set by **Hysteresis** (0 to 24 dB under it), so it doesn't chatter
   on a level that hovers around the threshold. The expander turns the signal down by
@@ -129,7 +133,9 @@ thresholds and closed when the level comes back between them, that Hold delays t
 exactly the hold time, that a closed gate sits at the Range (and is silent at −inf), that the
 expander matches `(level − threshold) × (ratio − 1)`, the attack and release ramps, that
 lookahead delays the audio by the reported latency and opens before the transient, and that
-Flip, the external key, stereo link, the sidechain filters and Listen do what they say.
+Flip, the external key, stereo link, the sidechain filters and Listen do what they say. They
+also check that every factory preset names real parameters in range, opens and closes without
+NaNs, and is recognised until a knob moves.
 
 ## Releases
 
