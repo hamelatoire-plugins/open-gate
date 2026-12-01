@@ -1,4 +1,5 @@
 use crate::dsp::RANGE_MIN_DB;
+use crate::presets::{current, PRESETS};
 use crate::{Column, GateParams, Mode, Shared, COLUMNS_PER_SECOND, HISTORY_COLUMNS};
 use egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
 use nice_plug::{context::gui::GuiContext, editor::dpi::LogicalSize, prelude::*};
@@ -124,7 +125,10 @@ impl NiceEguiApp for GateEditor {
             .show(ui, |ui| {
                 egui::Frame::default().inner_margin(10.0).show(ui, |ui| {
                     let advanced = params.advanced_view.load(Ordering::Relaxed);
-                    top_bar(ui, setter, params, &mut self.paused, advanced);
+                    if top_bar(ui, &gui, params, &mut self.paused, advanced) {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| switches(ui, setter, params));
+                    }
                     ui.add_space(6.0);
                     let expander = params.mode.value() == Mode::Expander;
                     if advanced {
@@ -194,7 +198,14 @@ fn toggle(ui: &mut egui::Ui, setter: &ParamSetter, param: &BoolParam, label: &st
     }
 }
 
-fn top_bar(ui: &mut egui::Ui, setter: &ParamSetter, params: &GateParams, paused: &mut bool, advanced: bool) {
+/// Roughly how wide [`switches`] is, in points.
+const SWITCHES_WIDTH: f32 = 280.0;
+
+/// Draws the header, and returns whether the advanced view's switches didn't fit on it and
+/// need a row of their own.
+fn top_bar(ui: &mut egui::Ui, gui: &GuiContext, params: &GateParams, paused: &mut bool, advanced: bool) -> bool {
+    let setter = &gui.param_setter();
+    let mut wrapped = false;
     ui.horizontal(|ui| {
         ui.label(RichText::new("OPEN GATE").size(17.0).strong().color(Color32::from_gray(225)));
         ui.add_space(16.0);
@@ -211,6 +222,22 @@ fn top_bar(ui: &mut egui::Ui, setter: &ParamSetter, params: &GateParams, paused:
             }
         }
         ui.separator();
+        ui.label(RichText::new("PRESET").color(LABEL));
+        let selected = current(params);
+        egui::ComboBox::from_id_salt("preset")
+            .width(140.0)
+            .selected_text(selected.map_or("Custom", |p| p.name))
+            .show_ui(ui, |ui| {
+                for preset in &PRESETS {
+                    let is = selected.is_some_and(|p| p.name == preset.name);
+                    if ui.selectable_label(is, preset.name).on_hover_text(preset.description).clicked() {
+                        preset.apply(params, gui);
+                    }
+                }
+            })
+            .response
+            .on_hover_text(selected.map_or("Your own settings. Pick a preset to start from", |p| p.description));
+        ui.separator();
         let mode = params.mode.value();
         for option in [Mode::Gate, Mode::Expander] {
             let name = Mode::variants()[option.to_index()];
@@ -218,33 +245,13 @@ fn top_bar(ui: &mut egui::Ui, setter: &ParamSetter, params: &GateParams, paused:
                 set(setter, &params.mode, option);
             }
         }
-        if advanced {
+        // The advanced view's switches stay on this row when there's room for them.
+        let inline = advanced && ui.available_width() >= SWITCHES_WIDTH + 80.0;
+        if inline {
             ui.separator();
-            toggle(
-                ui,
-                setter,
-                &params.flip,
-                "Flip",
-                "Ducks instead: turns the signal down by the range while the key is above the threshold",
-            );
-            ui.separator();
-            ui.label(RichText::new("Sidechain").color(LABEL));
-            toggle(
-                ui,
-                setter,
-                &params.external,
-                "External",
-                "Listens to the sidechain input instead of the track itself. Route a signal to the \
-                 plugin's sidechain input in the host.",
-            );
-            toggle(
-                ui,
-                setter,
-                &params.listen,
-                "🎧 Listen",
-                "Plays the filtered key signal, to set the sidechain filters by ear",
-            );
+            switches(ui, setter, params);
         }
+        wrapped = advanced && !inline;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .selectable_label(*paused, if *paused { "▶ Resume" } else { "⏸ Pause" })
@@ -269,6 +276,35 @@ fn top_bar(ui: &mut egui::Ui, setter: &ParamSetter, params: &GateParams, paused:
             }
         });
     });
+    wrapped
+}
+
+/// The advanced view's switches: Flip, and the sidechain's External and Listen.
+fn switches(ui: &mut egui::Ui, setter: &ParamSetter, params: &GateParams) {
+    toggle(
+        ui,
+        setter,
+        &params.flip,
+        "Flip",
+        "Ducks instead: turns the signal down by the range while the key is above the threshold",
+    );
+    ui.separator();
+    ui.label(RichText::new("Sidechain").color(LABEL));
+    toggle(
+        ui,
+        setter,
+        &params.external,
+        "External",
+        "Listens to the sidechain input instead of the track itself. Route a signal to the \
+         plugin's sidechain input in the host.",
+    );
+    toggle(
+        ui,
+        setter,
+        &params.listen,
+        "🎧 Listen",
+        "Plays the filtered key signal, to set the sidechain filters by ear",
+    );
 }
 
 fn knob_row(ui: &mut egui::Ui, setter: &ParamSetter, knobs: &[(&FloatParam, &str, bool)]) {
