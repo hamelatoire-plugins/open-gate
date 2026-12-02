@@ -18,6 +18,12 @@ macOS), written in Rust with [nice-plug](https://codeberg.org/RustAudio/nice-plu
   Cleanup, Vocal Noise Floor, Gentle Expander, Guitar Amp Hiss, Gated Reverb Chop and Duck
   Under Kick. A preset sets every control except External and Listen, goes through the host so
   it can be undone, and the menu shows "Custom" once you move a knob.
+- **User presets** in the same menu: **Save** the current settings under a name, then load,
+  or **Delete** them from the menu later. Each preset is a JSON file in
+  `Documents\Hamelatoire\Open Gate\Presets` on Windows, `~/Documents/Hamelatoire/Open Gate/Presets`
+  on Linux, and `~/Library/Audio/Presets/Hamelatoire/Open Gate/Presets` on macOS. The menu's
+  Folder button opens it, and a file copied there shows up in the menu. Presets leave External
+  and Listen alone, like the factory presets. See [ADR 0015](docs/adr/0015-user-presets.md).
 - **Gate** or **Expander** mode. The gate opens at the **Threshold** and closes again only
   below the close threshold, set by **Hysteresis** (0 to 24 dB under it), so it doesn't chatter
   on a level that hovers around the threshold. The expander turns the signal down by

@@ -1,5 +1,6 @@
 use crate::dsp::RANGE_MIN_DB;
-use crate::presets::{current, PRESETS};
+use crate::presets::{current, KEPT, PRESETS};
+use crate::user_presets::{Factory, PresetMenu};
 use crate::{Column, GateParams, Mode, Shared, COLUMNS_PER_SECOND, HISTORY_COLUMNS};
 use egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
 use nice_plug::{context::gui::GuiContext, editor::dpi::LogicalSize, prelude::*};
@@ -51,6 +52,7 @@ pub fn create(
         RepaintNotifier::new(),
         EguiNiceSettings::new().with_resize_hint(ResizeHint::resizable().with_min_logical_size(MIN_SIZE)),
         GateEditor {
+            presets: PresetMenu::new(crate::GatePlugin::NAME, crate::GatePlugin::CLAP_ID, &KEPT, params.user_preset.clone()),
             params,
             shared,
             gui: None,
@@ -70,6 +72,8 @@ pub struct GateEditor {
     columns: Vec<Column>,
     written: u64,
     paused: bool,
+    /// The preset menu, with the user presets (ADR 0016).
+    presets: PresetMenu,
 }
 
 impl GateEditor {
@@ -103,6 +107,7 @@ impl NiceEguiApp for GateEditor {
         style.visuals.selection.bg_fill = ACCENT.gamma_multiply(0.6);
         ctx.set_global_style(style);
         self.gui = Some(gui);
+        self.presets.refresh();
         Ok(())
     }
 
@@ -125,7 +130,7 @@ impl NiceEguiApp for GateEditor {
             .show(ui, |ui| {
                 egui::Frame::default().inner_margin(10.0).show(ui, |ui| {
                     let advanced = params.advanced_view.load(Ordering::Relaxed);
-                    if top_bar(ui, &gui, params, &mut self.paused, advanced) {
+                    if top_bar(ui, &gui, params, &mut self.paused, &mut self.presets, advanced) {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| switches(ui, setter, params));
                     }
@@ -203,7 +208,14 @@ const SWITCHES_WIDTH: f32 = 280.0;
 
 /// Draws the header, and returns whether the advanced view's switches didn't fit on it and
 /// need a row of their own.
-fn top_bar(ui: &mut egui::Ui, gui: &GuiContext, params: &GateParams, paused: &mut bool, advanced: bool) -> bool {
+fn top_bar(
+    ui: &mut egui::Ui,
+    gui: &GuiContext,
+    params: &GateParams,
+    paused: &mut bool,
+    presets: &mut PresetMenu,
+    advanced: bool,
+) -> bool {
     let setter = &gui.param_setter();
     let mut wrapped = false;
     ui.horizontal(|ui| {
@@ -223,20 +235,12 @@ fn top_bar(ui: &mut egui::Ui, gui: &GuiContext, params: &GateParams, paused: &mu
         }
         ui.separator();
         ui.label(RichText::new("PRESET").color(LABEL));
-        let selected = current(params);
-        egui::ComboBox::from_id_salt("preset")
-            .width(140.0)
-            .selected_text(selected.map_or("Custom", |p| p.name))
-            .show_ui(ui, |ui| {
-                for preset in &PRESETS {
-                    let is = selected.is_some_and(|p| p.name == preset.name);
-                    if ui.selectable_label(is, preset.name).on_hover_text(preset.description).clicked() {
-                        preset.apply(params, gui);
-                    }
-                }
-            })
-            .response
-            .on_hover_text(selected.map_or("Your own settings. Pick a preset to start from", |p| p.description));
+        let factory: Vec<Factory> =
+            PRESETS.iter().map(|p| Factory { name: p.name, description: p.description }).collect();
+        let selected = current(params).and_then(|c| PRESETS.iter().position(|p| p.name == c.name));
+        if let Some(preset) = presets.ui(ui, params, gui, &factory, selected).and_then(|i| PRESETS.get(i)) {
+            preset.apply(params, gui);
+        }
         ui.separator();
         let mode = params.mode.value();
         for option in [Mode::Gate, Mode::Expander] {
