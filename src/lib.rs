@@ -1,10 +1,11 @@
 use nice_plug::prelude::*;
 use nice_plug_egui::EguiEditorState;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 pub mod dsp;
 mod editor;
+pub mod user_presets;
 pub mod presets;
 
 use dsp::{Gate, Settings, HPF_OFF_HZ, LPF_OFF_HZ, MAX_CHANNELS, MAX_LOOKAHEAD_MS, RANGE_MIN_DB};
@@ -65,6 +66,11 @@ pub struct GateParams {
     /// the session but not a parameter: it changes nothing in the sound.
     #[persist = "advanced_view"]
     pub advanced_view: Arc<AtomicBool>,
+
+    /// The user preset last loaded or saved, so the menu still shows it after the editor or
+    /// the project is reopened (ADR 0016).
+    #[persist = "user-preset"]
+    pub user_preset: Arc<RwLock<String>>,
 
     #[id = "mode"]
     pub mode: EnumParam<Mode>,
@@ -163,6 +169,7 @@ impl Default for GateParams {
     fn default() -> Self {
         Self {
             advanced_view: Arc::new(AtomicBool::new(false)),
+            user_preset: Arc::new(RwLock::new(String::new())),
             mode: EnumParam::new("Mode", Mode::Gate),
             threshold: FloatParam::new("Threshold", -40.0, FloatRange::Linear { min: -80.0, max: 0.0 })
                 .with_step_size(0.1)
