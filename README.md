@@ -3,8 +3,27 @@
 A free noise gate and downward expander plugin, in VST3 and CLAP formats (plus Audio Unit on
 macOS), written in Rust with [nice-plug](https://codeberg.org/RustAudio/nice-plug) and egui.
 
-<img src="docs/screenshots/plugin-gate.png" alt="Open Gate in Gate mode: drum hits open the gate, the noise between them is cut, with the open and close thresholds and the gain envelope over the waveform" width="720">
+<img src="docs/screenshots/simple.png" alt="Open Gate's simple view in Gate mode: drum hits open the gate and the noise between them is cut, with one row of knobs (threshold, range, ratio, attack, release), the open and close thresholds and the gain envelope over the waveform" width="720">
 
+- **Simple and advanced views.** The simple view shows the mode and the five knobs most
+  sounds need: Threshold, Range, Ratio, Attack and Release. The advanced view adds Hysteresis,
+  Hold, Lookahead, the sidechain filters, Stereo Link, Flip and the sidechain switches. Hidden
+  controls keep working, and the simple view names any that are changed, so nothing shapes the
+  sound out of sight. The view is saved with the session.
+
+<img src="docs/screenshots/advanced.png" alt="Open Gate's advanced view: two rows of knobs adding hysteresis, lookahead, hold, the sidechain high-pass and low-pass filters and stereo link, and the Flip, External and Listen switches" width="720">
+
+
+- **Factory presets** in the header, in both views: Tight Kick, Snare with Room, Tom Bleed
+  Cleanup, Vocal Noise Floor, Gentle Expander, Guitar Amp Hiss, Gated Reverb Chop and Duck
+  Under Kick. A preset sets every control except External and Listen, goes through the host so
+  it can be undone, and the menu shows "Custom" once you move a knob.
+- **User presets** in the same menu: **Save** the current settings under a name, then load,
+  or **Delete** them from the menu later. Each preset is a JSON file in
+  `Documents\Hamelatoire\Open Gate\Presets` on Windows, `~/Documents/Hamelatoire/Open Gate/Presets`
+  on Linux, and `~/Library/Audio/Presets/Hamelatoire/Open Gate/Presets` on macOS. The menu's
+  Folder button opens it, and a file copied there shows up in the menu. Presets leave External
+  and Listen alone, like the factory presets. See [ADR 0015](docs/adr/0015-user-presets.md).
 - **Gate** or **Expander** mode. The gate opens at the **Threshold** and closes again only
   below the close threshold, set by **Hysteresis** (0 to 24 dB under it), so it doesn't chatter
   on a level that hovers around the threshold. The expander turns the signal down by
@@ -141,7 +160,9 @@ thresholds and closed when the level comes back between them, that Hold delays t
 exactly the hold time, that a closed gate sits at the Range (and is silent at −inf), that the
 expander matches `(level − threshold) × (ratio − 1)`, the attack and release ramps, that
 lookahead delays the audio by the reported latency and opens before the transient, and that
-Flip, the external key, stereo link, the sidechain filters and Listen do what they say.
+Flip, the external key, stereo link, the sidechain filters and Listen do what they say. They
+also check that every factory preset names real parameters in range, opens and closes without
+NaNs, and is recognised until a knob moves.
 
 ## Releases
 
@@ -155,8 +176,8 @@ to the pull request before merging it:
 | `release:major` | 0.1.4 → 1.0.0   |
 
 A merge without one of these labels publishes nothing. The release has the VST3 and CLAP
-bundles for Windows, Linux and macOS attached, the Audio Unit in the macOS zip, the Windows
-installer, and the Linux packages (.deb, .rpm and Arch). To publish a specific version, push a tag such as `v0.2.0`. See
+bundles for Windows, Linux and macOS attached, the Audio Unit in the macOS zip, the Windows and macOS
+installers, and the Linux packages (.deb, .rpm and Arch). To publish a specific version, push a tag such as `v0.2.0`. See
 [ADR 0009](docs/adr/0009-release-label-on-the-pull-request.md).
 
 After a release, run `/update-website` in Claude Code. The skill in

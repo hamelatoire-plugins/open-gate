@@ -1,4 +1,6 @@
 use crate::dsp::RANGE_MIN_DB;
+use crate::presets::{current, KEPT, PRESETS};
+use crate::user_presets::{Factory, PresetMenu};
 use crate::{Column, GateParams, Mode, Shared, COLUMNS_PER_SECOND, HISTORY_COLUMNS};
 use egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
 use nice_plug::{context::gui::GuiContext, editor::dpi::LogicalSize, prelude::*};
@@ -20,6 +22,8 @@ const ENVELOPE: Color32 = Color32::from_rgb(255, 196, 70);
 const OPEN: Color32 = Color32::from_rgb(90, 200, 120);
 const CLOSED: Color32 = Color32::from_rgb(200, 70, 60);
 const THRESHOLD: Color32 = Color32::from_rgb(235, 120, 90);
+/// The simple view's note about hidden controls that are changed.
+const WARNING: Color32 = Color32::from_rgb(240, 130, 70);
 
 /// The waveform's dB scale runs from this at the centre line to 0 dBFS at the edges.
 const WAVE_FLOOR_DB: f32 = -60.0;
@@ -48,6 +52,7 @@ pub fn create(
         RepaintNotifier::new(),
         EguiNiceSettings::new().with_resize_hint(ResizeHint::resizable().with_min_logical_size(MIN_SIZE)),
         GateEditor {
+            presets: PresetMenu::new(crate::GatePlugin::NAME, crate::GatePlugin::CLAP_ID, &KEPT, params.user_preset.clone()),
             params,
             shared,
             gui: None,
@@ -67,6 +72,8 @@ pub struct GateEditor {
     columns: Vec<Column>,
     written: u64,
     paused: bool,
+    /// The preset menu, with the user presets (ADR 0016).
+    presets: PresetMenu,
 }
 
 impl GateEditor {
@@ -100,6 +107,7 @@ impl NiceEguiApp for GateEditor {
         style.visuals.selection.bg_fill = ACCENT.gamma_multiply(0.6);
         ctx.set_global_style(style);
         self.gui = Some(gui);
+        self.presets.refresh();
         Ok(())
     }
 
@@ -121,33 +129,52 @@ impl NiceEguiApp for GateEditor {
             .min_size(Vec2::new(MIN_SIZE.width, MIN_SIZE.height))
             .show(ui, |ui| {
                 egui::Frame::default().inner_margin(10.0).show(ui, |ui| {
-                    top_bar(ui, setter, params, &mut self.paused);
+                    let advanced = params.advanced_view.load(Ordering::Relaxed);
+                    if top_bar(ui, &gui, params, &mut self.paused, &mut self.presets, advanced) {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| switches(ui, setter, params));
+                    }
                     ui.add_space(6.0);
                     let expander = params.mode.value() == Mode::Expander;
-                    knob_row(
-                        ui,
-                        setter,
-                        &[
-                            (&params.threshold, "THRESHOLD", true),
-                            (&params.hysteresis, "HYSTERESIS", !expander),
-                            (&params.range, "RANGE", true),
-                            (&params.ratio, "RATIO", expander),
-                            (&params.lookahead, "LOOKAHEAD", true),
-                        ],
-                    );
-                    ui.add_space(6.0);
-                    knob_row(
-                        ui,
-                        setter,
-                        &[
-                            (&params.attack, "ATTACK", true),
-                            (&params.hold, "HOLD", true),
-                            (&params.release, "RELEASE", true),
-                            (&params.sc_hpf, "SC HPF", true),
-                            (&params.sc_lpf, "SC LPF", true),
-                            (&params.link, "LINK", true),
-                        ],
-                    );
+                    if advanced {
+                        knob_row(
+                            ui,
+                            setter,
+                            &[
+                                (&params.threshold, "THRESHOLD", true),
+                                (&params.hysteresis, "HYSTERESIS", !expander),
+                                (&params.range, "RANGE", true),
+                                (&params.ratio, "RATIO", expander),
+                                (&params.lookahead, "LOOKAHEAD", true),
+                            ],
+                        );
+                        ui.add_space(6.0);
+                        knob_row(
+                            ui,
+                            setter,
+                            &[
+                                (&params.attack, "ATTACK", true),
+                                (&params.hold, "HOLD", true),
+                                (&params.release, "RELEASE", true),
+                                (&params.sc_hpf, "SC HPF", true),
+                                (&params.sc_lpf, "SC LPF", true),
+                                (&params.link, "LINK", true),
+                            ],
+                        );
+                    } else {
+                        // One row of knobs, so the waveform gets the other row's height.
+                        knob_row(
+                            ui,
+                            setter,
+                            &[
+                                (&params.threshold, "THRESHOLD", true),
+                                (&params.range, "RANGE", true),
+                                (&params.ratio, "RATIO", expander),
+                                (&params.attack, "ATTACK", true),
+                                (&params.release, "RELEASE", true),
+                            ],
+                        );
+                    }
                     ui.add_space(8.0);
 
                     let full = ui.available_rect_before_wrap();
@@ -176,10 +203,45 @@ fn toggle(ui: &mut egui::Ui, setter: &ParamSetter, param: &BoolParam, label: &st
     }
 }
 
-fn top_bar(ui: &mut egui::Ui, setter: &ParamSetter, params: &GateParams, paused: &mut bool) {
+/// Roughly how wide [`switches`] is, in points.
+const SWITCHES_WIDTH: f32 = 280.0;
+
+/// Draws the header, and returns whether the advanced view's switches didn't fit on it and
+/// need a row of their own.
+fn top_bar(
+    ui: &mut egui::Ui,
+    gui: &GuiContext,
+    params: &GateParams,
+    paused: &mut bool,
+    presets: &mut PresetMenu,
+    advanced: bool,
+) -> bool {
+    let setter = &gui.param_setter();
+    let mut wrapped = false;
     ui.horizontal(|ui| {
         ui.label(RichText::new("OPEN GATE").size(17.0).strong().color(Color32::from_gray(225)));
         ui.add_space(16.0);
+        for (text, value, hover) in [
+            ("SIMPLE", false, "The main controls only. The hidden ones keep working as set"),
+            ("ADVANCED", true, "Every control: hysteresis, hold, lookahead, flip, stereo link and the sidechain"),
+        ] {
+            if ui
+                .add_sized([84.0, 22.0], egui::Button::selectable(advanced == value, text))
+                .on_hover_text(hover)
+                .clicked()
+            {
+                params.advanced_view.store(value, Ordering::Relaxed);
+            }
+        }
+        ui.separator();
+        ui.label(RichText::new("PRESET").color(LABEL));
+        let factory: Vec<Factory> =
+            PRESETS.iter().map(|p| Factory { name: p.name, description: p.description }).collect();
+        let selected = current(params).and_then(|c| PRESETS.iter().position(|p| p.name == c.name));
+        if let Some(preset) = presets.ui(ui, params, gui, &factory, selected).and_then(|i| PRESETS.get(i)) {
+            preset.apply(params, gui);
+        }
+        ui.separator();
         let mode = params.mode.value();
         for option in [Mode::Gate, Mode::Expander] {
             let name = Mode::variants()[option.to_index()];
@@ -187,31 +249,13 @@ fn top_bar(ui: &mut egui::Ui, setter: &ParamSetter, params: &GateParams, paused:
                 set(setter, &params.mode, option);
             }
         }
-        ui.separator();
-        toggle(
-            ui,
-            setter,
-            &params.flip,
-            "Flip",
-            "Ducks instead: turns the signal down by the range while the key is above the threshold",
-        );
-        ui.separator();
-        ui.label(RichText::new("Sidechain").color(LABEL));
-        toggle(
-            ui,
-            setter,
-            &params.external,
-            "External",
-            "Listens to the sidechain input instead of the track itself. Route a signal to the \
-             plugin's sidechain input in the host.",
-        );
-        toggle(
-            ui,
-            setter,
-            &params.listen,
-            "🎧 Listen",
-            "Plays the filtered key signal, to set the sidechain filters by ear",
-        );
+        // The advanced view's switches stay on this row when there's room for them.
+        let inline = advanced && ui.available_width() >= SWITCHES_WIDTH + 80.0;
+        if inline {
+            ui.separator();
+            switches(ui, setter, params);
+        }
+        wrapped = advanced && !inline;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .selectable_label(*paused, if *paused { "▶ Resume" } else { "⏸ Pause" })
@@ -220,8 +264,51 @@ fn top_bar(ui: &mut egui::Ui, setter: &ParamSetter, params: &GateParams, paused:
             {
                 *paused = !*paused;
             }
+            // In the simple view, name the hidden controls that are shaping the sound.
+            let hidden = if advanced { Vec::new() } else { params.hidden_changes() };
+            if !hidden.is_empty() {
+                ui.add_space(8.0);
+                let text = format!("Also set in Advanced: {}", hidden.join(", "));
+                let label = egui::Label::new(RichText::new(text).size(12.0).color(WARNING)).truncate().sense(Sense::click());
+                if ui
+                    .add(label)
+                    .on_hover_text("These controls are hidden here but still shape the sound. Click to show them")
+                    .clicked()
+                {
+                    params.advanced_view.store(true, Ordering::Relaxed);
+                }
+            }
         });
     });
+    wrapped
+}
+
+/// The advanced view's switches: Flip, and the sidechain's External and Listen.
+fn switches(ui: &mut egui::Ui, setter: &ParamSetter, params: &GateParams) {
+    toggle(
+        ui,
+        setter,
+        &params.flip,
+        "Flip",
+        "Ducks instead: turns the signal down by the range while the key is above the threshold",
+    );
+    ui.separator();
+    ui.label(RichText::new("Sidechain").color(LABEL));
+    toggle(
+        ui,
+        setter,
+        &params.external,
+        "External",
+        "Listens to the sidechain input instead of the track itself. Route a signal to the \
+         plugin's sidechain input in the host.",
+    );
+    toggle(
+        ui,
+        setter,
+        &params.listen,
+        "🎧 Listen",
+        "Plays the filtered key signal, to set the sidechain filters by ear",
+    );
 }
 
 fn knob_row(ui: &mut egui::Ui, setter: &ParamSetter, knobs: &[(&FloatParam, &str, bool)]) {
