@@ -1,7 +1,9 @@
+use crate::accessibility::key_step;
 use crate::dsp::RANGE_MIN_DB;
 use crate::presets::{current, KEPT, PRESETS};
+use crate::update_check::{self, Notice, Updates};
 use crate::user_presets::{Factory, PresetMenu};
-use crate::{Column, GateParams, Mode, Shared, COLUMNS_PER_SECOND, HISTORY_COLUMNS};
+use crate::{Column, GateParams, Mains, Mode, Shared, COLUMNS_PER_SECOND, HISTORY_COLUMNS};
 use egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
 use nice_plug::{context::gui::GuiContext, editor::dpi::LogicalSize, prelude::*};
 use nice_plug_egui::{
@@ -17,10 +19,10 @@ const GRAPH: Color32 = Color32::from_rgb(13, 17, 23);
 const GRID: Color32 = Color32::from_rgb(38, 46, 57);
 const LABEL: Color32 = Color32::from_rgb(130, 142, 158);
 const ACCENT: Color32 = Color32::from_rgb(72, 176, 235);
-const INPUT: Color32 = Color32::from_rgb(70, 80, 94);
+const INPUT: Color32 = Color32::from_rgb(92, 104, 120);
 const ENVELOPE: Color32 = Color32::from_rgb(255, 196, 70);
 const OPEN: Color32 = Color32::from_rgb(90, 200, 120);
-const CLOSED: Color32 = Color32::from_rgb(200, 70, 60);
+const CLOSED: Color32 = Color32::from_rgb(232, 100, 88);
 const THRESHOLD: Color32 = Color32::from_rgb(235, 120, 90);
 /// The simple view's note about hidden controls that are changed.
 const WARNING: Color32 = Color32::from_rgb(240, 130, 70);
@@ -59,6 +61,7 @@ pub fn create(
             columns: vec![Column::default(); HISTORY_COLUMNS],
             written: 0,
             paused: false,
+            updates: Updates::new(),
         },
     )
 }
@@ -72,8 +75,10 @@ pub struct GateEditor {
     columns: Vec<Column>,
     written: u64,
     paused: bool,
-    /// The preset menu, with the user presets (ADR 0016).
+    /// The preset menu, with the user presets (ADR 0015).
     presets: PresetMenu,
+    /// The opt-in update notice (ADR 0017).
+    updates: Updates,
 }
 
 impl GateEditor {
@@ -108,6 +113,7 @@ impl NiceEguiApp for GateEditor {
         ctx.set_global_style(style);
         self.gui = Some(gui);
         self.presets.refresh();
+        self.updates.start();
         Ok(())
     }
 
@@ -185,6 +191,12 @@ impl NiceEguiApp for GateEditor {
                     }
                     waveform(ui, graph, params, &self.columns);
                     status(ui, side, params, &self.shared);
+                    // The update menu (ADR 0017) sits at the foot of the side panel, where
+                    // there is room for it at every window size.
+                    let foot = Rect::from_min_max(Pos2::new(side.left(), side.bottom() - 28.0), side.max);
+                    let layout = egui::Layout::centered_and_justified(egui::Direction::LeftToRight);
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(foot.shrink2(Vec2::new(20.0, 3.0))).layout(layout));
+                    update_menu(&mut child, &mut self.updates);
                 });
             });
     }
@@ -204,7 +216,7 @@ fn toggle(ui: &mut egui::Ui, setter: &ParamSetter, param: &BoolParam, label: &st
 }
 
 /// Roughly how wide [`switches`] is, in points.
-const SWITCHES_WIDTH: f32 = 280.0;
+const SWITCHES_WIDTH: f32 = 450.0;
 
 /// Draws the header, and returns whether the advanced view's switches didn't fit on it and
 /// need a row of their own.
@@ -309,6 +321,58 @@ fn switches(ui: &mut egui::Ui, setter: &ParamSetter, params: &GateParams) {
         "🎧 Listen",
         "Plays the filtered key signal, to set the sidechain filters by ear",
     );
+    ui.separator();
+    ui.label(RichText::new("Hum").color(LABEL));
+    let mains = params.sc_mains.value();
+    for (value, label) in [(Mains::Off, "Off"), (Mains::Fifty, "50 Hz"), (Mains::Sixty, "60 Hz")] {
+        let response = ui
+            .selectable_label(mains == value, label)
+            .on_hover_text("Keeps mains hum from holding the gate open. Filters only what the gate hears");
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, true, mains == value, format!("Mains hum filter {label}"))
+        });
+        if response.clicked() {
+            set(setter, &params.sc_mains, value);
+        }
+    }
+}
+
+/// The update menu (ADR 0017): the notice when a newer release is out, and the opt-in
+/// setting. The text says exactly what is sent. Nothing is downloaded or installed.
+fn update_menu(ui: &mut egui::Ui, updates: &mut Updates) {
+    let notice: Option<Notice> = updates.visible();
+    // A new release changes the menu's words, not just its colour.
+    let label = match &notice {
+        Some(_) => RichText::new("New version").color(ENVELOPE).strong(),
+        None => RichText::new("Updates"),
+    };
+    ui.menu_button(label, |ui| {
+        ui.set_max_width(260.0);
+        if let Some(n) = &notice {
+            ui.label(format!("{} is out.", n.tag));
+            if ui.button("Open release page").clicked() {
+                update_check::open_release_page(&n.url);
+            }
+            if ui.button("Skip this version").clicked() {
+                updates.skip(&n.tag);
+            }
+            if ui.button("Dismiss").clicked() {
+                updates.dismiss();
+            }
+            ui.separator();
+        }
+        let mut on = updates.state.enabled;
+        if ui.checkbox(&mut on, "Check for updates").changed() {
+            updates.set_enabled(on);
+        }
+        ui.label(
+            RichText::new(
+                "Off by default. When on, at most once a day, it asks GitHub for the latest release. Sent: your \
+                 IP address and this plugin's version. Nothing is downloaded or installed.",
+            )
+            .small(),
+        );
+    });
 }
 
 fn knob_row(ui: &mut egui::Ui, setter: &ParamSetter, knobs: &[(&FloatParam, &str, bool)]) {
@@ -330,6 +394,36 @@ fn knob(ui: &mut egui::Ui, setter: &ParamSetter, param: &FloatParam, label: &str
     let knob_rect = Rect::from_min_size(area.min, Vec2::splat(area.height()));
     let id = ui.scope_id().with(label);
     let response = ui.interact(knob_rect, id, Sense::click_and_drag());
+
+    let value_text = param.to_string();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, format!("{label}: {value_text}")));
+    if response.clicked() || response.drag_started() {
+        response.request_focus();
+    }
+    if response.has_focus() {
+        // The arrows turn the knob, so they must not move the focus. Tab still does.
+        ui.memory_mut(|m| {
+            let filter = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+            m.set_focus_lock_filter(response.id, filter);
+        });
+        // Delete goes back to the default, as a double-click does.
+        if ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) {
+            set(setter, param, param.default_plain_value());
+        }
+        let step = key_step(ui);
+        if step != 0.0 {
+            // A stepped parameter would swallow a step smaller than its own, so take at
+            // least one.
+            let normalized = param.unmodulated_normalized_value();
+            let mut next = (normalized + step).clamp(0.0, 1.0);
+            if param.preview_plain(next) == param.unmodulated_plain_value() {
+                next = if step > 0.0 { param.next_normalized_step(normalized, false) } else { param.previous_normalized_step(normalized, false) };
+            }
+            setter.begin_set_parameter(param);
+            setter.set_parameter_normalized(param, next);
+            setter.end_set_parameter(param);
+        }
+    }
 
     if response.double_clicked() {
         set(setter, param, param.default_plain_value());
@@ -370,6 +464,9 @@ fn knob(ui: &mut egui::Ui, setter: &ParamSetter, param: &FloatParam, label: &str
     painter.add(Shape::line(arc(0.0, value), Stroke::new(4.0_f32, dim(ACCENT))));
     let hovered = response.hovered() || response.dragged();
     painter.circle_filled(center, radius - 6.0, dim(Color32::from_gray(if hovered { 70 } else { 55 })));
+    if response.has_focus() {
+        painter.circle_stroke(center, radius + 2.5, Stroke::new(1.5, Color32::WHITE));
+    }
     let angle = start + sweep * value;
     painter.line_segment(
         [center + Vec2::angled(angle) * (radius - 14.0), center + Vec2::angled(angle) * (radius - 7.0)],
@@ -519,6 +616,9 @@ fn status(ui: &mut egui::Ui, rect: Rect, params: &GateParams, shared: &Shared) {
     let center = Pos2::new(rect.center().x, rect.top() + 56.0);
     let closed = if params.mode.value() == Mode::Expander { "EXPANDING" } else { "CLOSED" };
     let (color, text) = if open { (OPEN, "OPEN") } else { (CLOSED, closed) };
+    ui.interact(rect, ui.scope_id().with("status"), Sense::hover()).widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Label, true, format!("Gate {}, gain {gain:.0} dB", text.to_lowercase()))
+    });
     painter.circle_filled(center, 34.0, color.gamma_multiply(0.25));
     painter.circle_filled(center, 26.0, color);
     painter.text(
@@ -532,7 +632,7 @@ fn status(ui: &mut egui::Ui, rect: Rect, params: &GateParams, shared: &Shared) {
     // The gain as a bar going down from 0 dB.
     let meter = Rect::from_min_max(
         Pos2::new(rect.center().x - 10.0, rect.top() + 140.0),
-        Pos2::new(rect.center().x + 10.0, rect.bottom() - 70.0),
+        Pos2::new(rect.center().x + 10.0, rect.bottom() - 96.0),
     );
     if meter.height() > 20.0 {
         painter.rect_filled(meter, 2.0, GRAPH);
@@ -559,7 +659,7 @@ fn status(ui: &mut egui::Ui, rect: Rect, params: &GateParams, shared: &Shared) {
     }
     let gain_text = if gain <= RANGE_MIN_DB { "-inf dB".to_owned() } else { format!("{gain:.1} dB") };
     painter.text(
-        Pos2::new(rect.center().x, rect.bottom() - 52.0),
+        Pos2::new(rect.center().x, rect.bottom() - 78.0),
         Align2::CENTER_CENTER,
         format!("Gain {gain_text}"),
         FontId::proportional(13.0),
@@ -569,17 +669,59 @@ fn status(ui: &mut egui::Ui, rect: Rect, params: &GateParams, shared: &Shared) {
     let ms = latency as f32 / shared.sample_rate.load(Ordering::Relaxed) * 1000.0;
     let source = if params.external.value() { "Key: sidechain" } else { "Key: input" };
     painter.text(
-        Pos2::new(rect.center().x, rect.bottom() - 32.0),
+        Pos2::new(rect.center().x, rect.bottom() - 58.0),
         Align2::CENTER_CENTER,
         source,
         FontId::proportional(12.0),
         LABEL,
     );
     painter.text(
-        Pos2::new(rect.center().x, rect.bottom() - 14.0),
+        Pos2::new(rect.center().x, rect.bottom() - 40.0),
         Align2::CENTER_CENTER,
         format!("Latency {ms:.1} ms ({latency} smp)"),
         FontId::proportional(12.0),
         LABEL,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accessibility::{contrast, delta_e, simulate};
+
+    fn rgb(c: Color32) -> [u8; 3] {
+        [c.r(), c.g(), c.b()]
+    }
+
+    /// WCAG AA for text (ADR 0021).
+    #[test]
+    fn text_colours_reach_4_5_to_1() {
+        for bg in [BACKGROUND, PANEL, GRAPH] {
+            for text in [LABEL, ACCENT, ENVELOPE, OPEN, CLOSED, THRESHOLD, WARNING] {
+                let ratio = contrast(rgb(text), rgb(bg));
+                assert!(ratio >= 4.5, "{text:?} on {bg:?} is {ratio:.2}");
+            }
+        }
+    }
+
+    /// WCAG AA for graphics.
+    #[test]
+    fn the_waveform_reaches_3_to_1_against_the_graph() {
+        for mark in [INPUT, ACCENT, ENVELOPE, THRESHOLD] {
+            let ratio = contrast(rgb(mark), rgb(GRAPH));
+            assert!(ratio >= 3.0, "{mark:?} is {ratio:.2}");
+        }
+    }
+
+    /// The pairs that share the graph or swap in one place stay apart with every kind of
+    /// colour vision.
+    #[test]
+    fn colour_pairs_stay_apart_for_colour_blind_users() {
+        for kind in ["protan", "deutan", "tritan"] {
+            for (a, b) in [(OPEN, CLOSED), (INPUT, ACCENT), (ENVELOPE, ACCENT), (ENVELOPE, THRESHOLD)] {
+                let difference = delta_e(simulate(rgb(a), kind), simulate(rgb(b), kind));
+                assert!(difference > 10.0, "{kind}: {a:?} and {b:?} are {difference:.1} apart");
+            }
+        }
+    }
 }

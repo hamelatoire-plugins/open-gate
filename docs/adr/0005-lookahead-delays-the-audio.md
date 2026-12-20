@@ -14,3 +14,5 @@ Lookahead (0 to 10 ms) delays the audio but not the key, so the gate starts open
 
 - Changing Lookahead changes the latency. Hosts handle that, but some briefly glitch when it changes during playback, so it isn't something to automate.
 - The standalone can't report latency, so its output is late by the lookahead.
+
+The latency is now fixed at the longest lookahead: see ADR 0018.

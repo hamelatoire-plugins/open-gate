@@ -92,8 +92,9 @@ pub const PRESETS: [Preset; 8] = [
 ];
 
 /// The parameters a preset doesn't set itself: the external sidechain switch, which depends on
-/// what the session routes to the plugin, and Listen, which is for monitoring, not the sound.
-pub const KEPT: [&str; 2] = ["external", "listen"];
+/// what the session routes to the plugin, the mains filter, which depends on the country and
+/// the rig, and Listen, which is for monitoring, not the sound.
+pub const KEPT: [&str; 3] = ["external", "listen", "sc_mains"];
 
 impl Preset {
     /// The normalized value this preset gives the parameter, or `None` for one it keeps.

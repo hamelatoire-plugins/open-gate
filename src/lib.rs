@@ -7,6 +7,10 @@ pub mod dsp;
 mod editor;
 pub mod user_presets;
 pub mod presets;
+pub mod update_check;
+#[cfg(test)]
+mod host_tests;
+pub mod accessibility;
 
 use dsp::{Gate, Settings, HPF_OFF_HZ, LPF_OFF_HZ, MAX_CHANNELS, MAX_LOOKAHEAD_MS, RANGE_MIN_DB};
 
@@ -58,6 +62,19 @@ pub enum Mode {
     #[id = "expander"]
     #[name = "Expander"]
     Expander,
+}
+
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mains {
+    #[id = "off"]
+    #[name = "Off"]
+    Off,
+    #[id = "50hz"]
+    #[name = "50 Hz"]
+    Fifty,
+    #[id = "60hz"]
+    #[name = "60 Hz"]
+    Sixty,
 }
 
 #[derive(Params)]
@@ -112,6 +129,10 @@ pub struct GateParams {
 
     #[id = "sc_lpf"]
     pub sc_lpf: FloatParam,
+
+    /// Keeps mains hum from holding the gate open (ADR 0022).
+    #[id = "sc_mains"]
+    pub sc_mains: EnumParam<Mains>,
 
     /// Output the filtered key instead of the gated audio.
     #[id = "listen"]
@@ -212,6 +233,7 @@ impl Default for GateParams {
             )
             .with_step_size(1.0)
             .with_value_to_string(format_hz(LPF_OFF_HZ)),
+            sc_mains: EnumParam::new("Mains Filter", Mains::Off),
             listen: BoolParam::new("Listen to Sidechain", false),
             flip: BoolParam::new("Flip", false),
             link: FloatParam::new("Stereo Link", 1.0, FloatRange::Linear { min: 0.0, max: 1.0 })
@@ -238,6 +260,7 @@ impl GateParams {
             ("External", changed(&self.external)),
             ("SC HPF", changed(&self.sc_hpf)),
             ("SC LPF", changed(&self.sc_lpf)),
+            ("Mains", self.sc_mains.value() != Mains::Off),
             ("Listen", changed(&self.listen)),
             ("Flip", changed(&self.flip)),
             ("Link", changed(&self.link)),
@@ -264,6 +287,11 @@ impl GateParams {
             lookahead_ms: self.lookahead.value(),
             hpf_hz: self.sc_hpf.value(),
             lpf_hz: self.sc_lpf.value(),
+            mains: match self.sc_mains.value() {
+                Mains::Off => dsp::Mains::Off,
+                Mains::Fifty => dsp::Mains::Fifty,
+                Mains::Sixty => dsp::Mains::Sixty,
+            },
             link: self.link.value(),
             flip: self.flip.value(),
             listen: self.listen.value(),
@@ -288,7 +316,7 @@ pub struct GatePlugin {
 
 impl Default for GatePlugin {
     fn default() -> Self {
-        Self {
+        let plugin = Self {
             params: Arc::new(GateParams::default()),
             shared: Arc::new(Shared {
                 history: Mutex::new(History {
@@ -307,7 +335,10 @@ impl Default for GatePlugin {
             column: Column::default(),
             column_filled: 0,
             pending: Vec::with_capacity(PENDING_COLUMNS),
-        }
+        };
+        // macOS allocates a mutex the first time it's locked, which must not be `process`.
+        drop(plugin.shared.history.lock());
+        plugin
     }
 }
 
@@ -411,18 +442,13 @@ impl Plugin for GatePlugin {
         &mut self,
         buffer: &mut Buffer,
         aux: &mut AuxiliaryBuffers,
-        context: &mut impl ProcessContext<Self>,
+        _context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         let Some(mut gate) = self.gate.take() else {
             return ProcessStatus::Normal;
         };
         let settings = self.params.settings();
-        let latency = gate.latency();
         gate.set(&settings);
-        if gate.latency() != latency {
-            context.set_latency_samples(gate.latency() as u32);
-            self.shared.latency.store(gate.latency() as u32, Ordering::Relaxed);
-        }
 
         let external = self.params.external.value();
         let sidechain = aux.inputs.first().map(|b| b.as_slice_immutable());
