@@ -16,14 +16,14 @@ macOS), written in Rust with [nice-plug](https://codeberg.org/RustAudio/nice-plu
 
 - **Factory presets** in the header, in both views: Tight Kick, Snare with Room, Tom Bleed
   Cleanup, Vocal Noise Floor, Gentle Expander, Guitar Amp Hiss, Gated Reverb Chop and Duck
-  Under Kick. A preset sets every control except External and Listen, goes through the host so
+  Under Kick. A preset sets every control except External, Listen and Hum, goes through the host so
   it can be undone, and the menu shows "Custom" once you move a knob.
 - **User presets** in the same menu: **Save** the current settings under a name, then load,
   or **Delete** them from the menu later. Each preset is a JSON file in
   `Documents\Hamelatoire\Open Gate\Presets` on Windows, `~/Documents/Hamelatoire/Open Gate/Presets`
   on Linux, and `~/Library/Audio/Presets/Hamelatoire/Open Gate/Presets` on macOS. The menu's
   Folder button opens it, and a file copied there shows up in the menu. Presets leave External
-  and Listen alone, like the factory presets. See [ADR 0015](docs/adr/0015-user-presets.md).
+  Listen and Hum alone, like the factory presets. See [ADR 0015](docs/adr/0015-user-presets.md).
 - **Gate** or **Expander** mode. The gate opens at the **Threshold** and closes again only
   below the close threshold, set by **Hysteresis** (0 to 24 dB under it), so it doesn't chatter
   on a level that hovers around the threshold. The expander turns the signal down by
@@ -33,10 +33,13 @@ macOS), written in Rust with [nice-plug](https://codeberg.org/RustAudio/nice-plu
 - **Attack** (0 to 100 ms), **Hold** (0 to 1 s) and **Release** (1 ms to 2 s). Hold keeps the
   gate open for a while after the signal falls, before the release starts.
 - **Lookahead** up to 10 ms, so the gate is already open when a transient arrives. The plugin
-  reports it to the host as latency, so the track stays in time.
+  always reports 10 ms of latency to the host, whatever the knob says, so the track stays in
+  time and the latency never changes under a session.
 - **Sidechain**: switch to **External** to key the gate from another track routed to the
   plugin's sidechain input. The key goes through a high-pass and a low-pass filter (**SC HPF**,
   **SC LPF**), and **Listen** plays the filtered key so you can set them by ear.
+- **Hum** (Off, 50 Hz, 60 Hz) notches mains hum out of what the gate hears, so hum can't hold
+  it open. The audio is untouched.
 - **Flip** turns it into a ducker: the signal drops by the range while the key is above the
   threshold.
 - **Stereo Link** from 0% (each channel gates on its own) to 100% (both follow the louder one).
@@ -45,7 +48,10 @@ macOS), written in Rust with [nice-plug](https://codeberg.org/RustAudio/nice-plu
   strip showing when the gate was open. Beside it, an open/closed light, a gain meter and the
   latency.
 - Drag the corner to resize the window. Drag a knob up or down to turn it, hold Shift for fine
-  steps, and double-click to reset it. Middle-click the graph to pause it.
+  steps, and double-click to reset it. Middle-click the graph to pause it. From the keyboard, Tab to a
+  knob, turn it with the arrows or Page Up and Page Down, and press Delete to reset it.
+- **Updates**: an optional check for a newer release, off by default. When on, at most once a
+  day, it asks GitHub for the latest release, and never downloads anything.
 
 <img src="docs/screenshots/plugin-expander.png" alt="Open Gate in Expander mode at 1:2 with a -40 dB range and 5 ms of lookahead" width="720">
 
@@ -63,8 +69,8 @@ routed, the gate stays closed.
 the highest peak of the last 10 ms. In Gate mode the level opens and closes the gate with
 hysteresis. In Expander mode it gives a gain from the expansion curve. The gain moves towards
 that target in a straight line in dB, through the whole range in the Attack or Release time,
-and waits for the Hold time before it starts going down. The audio is delayed by the lookahead
-before the gain is applied. `src/editor.rs` draws the waveform from columns of 5 ms that the
+and waits for the Hold time before it starts going down. The audio is delayed by 10 ms and the
+key by 10 ms less the lookahead. `src/editor.rs` draws the waveform from columns of 5 ms that the
 audio thread hands over without ever waiting for the editor, and nothing on the audio thread
 allocates.
 
@@ -93,6 +99,10 @@ hosts that only load Audio Units. It's the CLAP wrapped with
 [clap-wrapper](https://github.com/free-audio/clap-wrapper), with the CLAP inside it, so it works
 on its own. To build it on a Mac, run `./au/build.sh` after
 `cargo xtask bundle-universal gate --release`. CI checks it with Apple's `auval`.
+
+There is also an AUv3, `OpenGate AUv3.app`, for hosts that load only AUv3: run
+`./au/build-auv3.sh` (needs Xcode), then open the app once so macOS lists its extension. It is
+sandboxed, so it keeps its user presets apart from the other formats.
 
 The macOS builds aren't signed, so macOS blocks them at first. After copying them to
 `~/Library/Audio/Plug-Ins/VST3`, `~/Library/Audio/Plug-Ins/CLAP` and
@@ -176,7 +186,7 @@ to the pull request before merging it:
 | `release:major` | 0.1.4 → 1.0.0   |
 
 A merge without one of these labels publishes nothing. The release has the VST3 and CLAP
-bundles for Windows, Linux and macOS attached, the Audio Unit in the macOS zip, the Windows and macOS
+bundles for Windows, Linux and macOS attached, the Audio Units in the macOS zip, the Windows and macOS
 installers, and the Linux packages (.deb, .rpm and Arch). To publish a specific version, push a tag such as `v0.2.0`. See
 [ADR 0009](docs/adr/0009-release-label-on-the-pull-request.md).
 

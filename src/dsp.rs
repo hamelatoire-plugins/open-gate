@@ -3,19 +3,22 @@
 //! Each sample goes through four stages:
 //!
 //! 1. The **key** (the main input, or the sidechain) runs through the sidechain high-pass and
-//!    low-pass filters, then a peak detector that holds the highest level of the last
+//!    low-pass filters (after the optional mains-hum notches), then a peak detector that holds the highest level of the last
 //!    [`DETECTOR_MS`].
 //! 2. Stereo link blends each channel's level towards the loudest channel's.
 //! 3. A **gain computer** turns the level into a target gain: in Gate mode 0 dB while open and
 //!    the range while closed, with the close threshold below the open one (hysteresis); in
 //!    Expander mode the downward expansion curve below the threshold, never below the range.
 //! 4. The gain moves towards the target: up at the attack rate, down at the release rate, but
-//!    only after it has wanted to go down for the hold time. The audio it multiplies is delayed
-//!    by the lookahead, so the gate opens before a transient reaches the output.
+//!    only after it has wanted to go down for the hold time.
+//!
+//! The audio is always delayed by [`MAX_LOOKAHEAD_MS`] and the key by that minus the
+//! lookahead, so the gate opens before a transient reaches the output and the latency never
+//! changes with a control (ADR 0018).
 
 /// The most channels the plugin processes.
 pub const MAX_CHANNELS: usize = 2;
-/// The longest lookahead, which sizes the delay lines.
+/// The longest lookahead. The audio is always delayed by this much (ADR 0018).
 pub const MAX_LOOKAHEAD_MS: f32 = 10.0;
 /// The peak detector reports the highest level of this much past key signal.
 pub const DETECTOR_MS: f32 = 10.0;
@@ -33,6 +36,24 @@ const SILENCE_DB: f32 = -200.0;
 pub enum Mode {
     Gate,
     Expander,
+}
+
+/// The mains hum the detector ignores (ADR 0022).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mains {
+    Off,
+    Fifty,
+    Sixty,
+}
+
+impl Mains {
+    fn hz(self) -> Option<f32> {
+        match self {
+            Mains::Off => None,
+            Mains::Fifty => Some(50.0),
+            Mains::Sixty => Some(60.0),
+        }
+    }
 }
 
 /// Everything the user sets, in plain units.
@@ -54,12 +75,14 @@ pub struct Settings {
     pub hold_ms: f32,
     /// Time for the gain to fall through the whole range, in ms.
     pub release_ms: f32,
-    /// How far the audio is delayed behind the key, in ms.
+    /// How far ahead of the audio the gate hears the key, in ms.
     pub lookahead_ms: f32,
     /// Sidechain high-pass frequency; [`HPF_OFF_HZ`] or below is off.
     pub hpf_hz: f32,
     /// Sidechain low-pass frequency; [`LPF_OFF_HZ`] or above is off.
     pub lpf_hz: f32,
+    /// Notches the mains frequency and its second harmonic out of the key.
+    pub mains: Mains,
     /// Stereo link, from 0 (each channel on its own) to 1 (both follow the louder one).
     pub link: f32,
     /// Ducks instead of gating: turns the signal down while the key is above the threshold.
@@ -82,6 +105,7 @@ impl Default for Settings {
             lookahead_ms: 0.0,
             hpf_hz: HPF_OFF_HZ,
             lpf_hz: LPF_OFF_HZ,
+            mains: Mains::Off,
             link: 1.0,
             flip: false,
             listen: false,
@@ -125,6 +149,9 @@ pub fn db_of_gain(gain: f32) -> f32 {
     }
 }
 
+/// The width of the mains notches.
+const NOTCH_Q: f32 = 8.0;
+
 /// A second-order filter (RBJ cookbook), in transposed direct form II.
 #[derive(Debug, Clone, Copy, Default)]
 struct Biquad {
@@ -145,6 +172,16 @@ impl Biquad {
             [(1.0 - cos) / 2.0, 1.0 - cos, (1.0 - cos) / 2.0]
         };
         self.b = b.map(|b| b / a0);
+        self.a = [-2.0 * cos / a0, (1.0 - alpha) / a0];
+    }
+
+    /// A true notch at `freq`, narrow enough to leave its neighbours nearly untouched.
+    fn set_notch(&mut self, freq: f32, sample_rate: f32) {
+        let w = std::f32::consts::TAU * (freq / sample_rate).min(0.49);
+        let (sin, cos) = w.sin_cos();
+        let alpha = sin / (2.0 * NOTCH_Q);
+        let a0 = 1.0 + alpha;
+        self.b = [1.0 / a0, -2.0 * cos / a0, 1.0 / a0];
         self.a = [-2.0 * cos / a0, (1.0 - alpha) / a0];
     }
 
@@ -187,6 +224,8 @@ impl PeakDetector {
 /// One channel's state.
 #[derive(Debug, Clone)]
 struct Channel {
+    /// Notches at the mains frequency and twice it.
+    notches: [Biquad; 2],
     hpf: Biquad,
     lpf: Biquad,
     detector: PeakDetector,
@@ -197,6 +236,8 @@ struct Channel {
     /// Samples of hold left.
     hold_left: usize,
     delay: Vec<f32>,
+    /// The key, delayed by the latency minus the lookahead.
+    key_delay: Vec<f32>,
 }
 
 /// What one sample did, for the display.
@@ -220,6 +261,8 @@ pub struct Gate {
     settings: Settings,
     channels: [Channel; MAX_CHANNELS],
     write: usize,
+    /// The audio's delay, fixed by the sample rate.
+    latency: usize,
     // Derived from the settings in `set()`.
     lookahead: usize,
     hold: usize,
@@ -235,6 +278,7 @@ impl Gate {
     pub fn new(sample_rate: f32) -> Self {
         let delay_len = (MAX_LOOKAHEAD_MS / 1000.0 * sample_rate).ceil() as usize + 1;
         let channel = Channel {
+            notches: [Biquad::default(); 2],
             hpf: Biquad::default(),
             lpf: Biquad::default(),
             detector: PeakDetector::default(),
@@ -242,12 +286,14 @@ impl Gate {
             gain_db: RANGE_MIN_DB,
             hold_left: 0,
             delay: vec![0.0; delay_len],
+            key_delay: vec![0.0; delay_len],
         };
         let mut gate = Self {
             sample_rate,
             settings: Settings::default(),
             channels: [channel.clone(), channel],
             write: 0,
+            latency: ((MAX_LOOKAHEAD_MS / 1000.0 * sample_rate).round() as usize).min(delay_len - 1),
             lookahead: 0,
             hold: 0,
             attack_step: 0.0,
@@ -264,15 +310,16 @@ impl Gate {
         gate
     }
 
-    /// The lookahead in samples for these settings: the latency to report.
-    pub fn latency_for(&self, settings: &Settings) -> usize {
-        let max = self.channels[0].delay.len() - 1;
-        ((settings.lookahead_ms.clamp(0.0, MAX_LOOKAHEAD_MS) / 1000.0 * self.sample_rate).round() as usize)
-            .min(max)
+    /// The latency to report, in samples. It depends on the sample rate alone, so a control
+    /// never changes it while the plugin is active (ADR 0018).
+    pub fn latency(&self) -> usize {
+        self.latency
     }
 
-    pub fn latency(&self) -> usize {
-        self.lookahead
+    /// The lookahead in samples.
+    fn lookahead_samples(&self, settings: &Settings) -> usize {
+        ((settings.lookahead_ms.clamp(0.0, MAX_LOOKAHEAD_MS) / 1000.0 * self.sample_rate).round() as usize)
+            .min(self.latency)
     }
 
     pub fn settings(&self) -> &Settings {
@@ -287,7 +334,7 @@ impl Gate {
         let old = self.settings;
         self.settings = *settings;
         let sr = self.sample_rate;
-        self.lookahead = self.latency_for(settings);
+        self.lookahead = self.lookahead_samples(settings);
         self.hold = (settings.hold_ms.max(0.0) / 1000.0 * sr).round() as usize;
         // The gain ramps linearly in dB, crossing the whole range in the attack or release time.
         let span = (-settings.range_db).max(1.0);
@@ -305,7 +352,14 @@ impl Gate {
         self.lpf_on = settings.lpf_hz < LPF_OFF_HZ;
         let hpf_changed = settings.hpf_hz != old.hpf_hz;
         let lpf_changed = settings.lpf_hz != old.lpf_hz;
+        let mains_changed = settings.mains != old.mains;
         for channel in &mut self.channels {
+            if let (true, Some(hz)) = (mains_changed, settings.mains.hz()) {
+                for (n, notch) in channel.notches.iter_mut().enumerate() {
+                    notch.set_notch(hz * (n + 1) as f32, sr);
+                    notch.reset();
+                }
+            }
             if hpf_changed {
                 channel.hpf.set(true, settings.hpf_hz.max(HPF_OFF_HZ), sr);
             }
@@ -319,6 +373,7 @@ impl Gate {
     pub fn reset(&mut self) {
         let floor = self.settings.range_db.min(0.0);
         for channel in &mut self.channels {
+            channel.notches.iter_mut().for_each(Biquad::reset);
             channel.hpf.reset();
             channel.lpf.reset();
             channel.detector = PeakDetector::default();
@@ -326,6 +381,7 @@ impl Gate {
             channel.gain_db = floor;
             channel.hold_left = 0;
             channel.delay.fill(0.0);
+            channel.key_delay.fill(0.0);
         }
         self.write = 0;
     }
@@ -338,12 +394,21 @@ impl Gate {
         let close_db = s.close_threshold_db();
         let floor = s.range_db.min(0.0);
 
+        let len = self.channels[0].delay.len();
+        let skew_read = (self.write + len - (self.latency - self.lookahead)) % len;
+
         // The key's level per channel, then linked.
         let mut filtered = [0.0; MAX_CHANNELS];
         let mut levels = [0.0f32; MAX_CHANNELS];
         for c in 0..n {
             let channel = &mut self.channels[c];
-            let mut x = key[c.min(key.len().saturating_sub(1))];
+            channel.key_delay[self.write] = key[c.min(key.len().saturating_sub(1))];
+            let mut x = channel.key_delay[skew_read];
+            if s.mains != Mains::Off {
+                for notch in &mut channel.notches {
+                    x = notch.process(x);
+                }
+            }
             if self.hpf_on {
                 x = channel.hpf.process(x);
             }
@@ -356,8 +421,9 @@ impl Gate {
         let loudest = levels[..n].iter().fold(0.0f32, |a, &b| a.max(b));
         let link = s.link.clamp(0.0, 1.0);
 
-        let len = self.channels[0].delay.len();
-        let read = (self.write + len - self.lookahead) % len;
+        // Listening, the filtered key in the delay line was already delayed on its way in.
+        let delay = if s.listen { self.lookahead } else { self.latency };
+        let read = (self.write + len - delay) % len;
         let mut frame = Frame {
             input: 0.0,
             output: 0.0,
@@ -512,8 +578,9 @@ mod tests {
     #[test]
     fn hold_delays_the_release_by_the_hold_time() {
         let without = closing_sample(0.0);
-        // Without hold, the gate closes once the detector's window has passed.
-        assert!(without - ms(100.0) <= ms(DETECTOR_MS) + 1, "closed {} samples late", without - ms(100.0));
+        // Without hold, the gate closes once the detector's window has passed, in output time.
+        let stop = ms(100.0) + ms(MAX_LOOKAHEAD_MS);
+        assert!(without - stop <= ms(DETECTOR_MS) + 1, "closed {} samples late", without - stop);
         for hold in [5.0, 50.0, 250.0] {
             let with = closing_sample(hold);
             assert_eq!(with - without, ms(hold), "hold {hold} ms");
@@ -605,8 +672,9 @@ mod tests {
             gains.push(gate.process(&mut [x], &[x]).gain_db);
         }
         // Halfway through the attack, halfway up the range.
-        assert!((gains[ms(5.0) - 1] + 20.0).abs() < 0.1, "{}", gains[ms(5.0) - 1]);
-        assert_eq!(gains[ms(10.0)], 0.0);
+        let delay = ms(MAX_LOOKAHEAD_MS);
+        assert!((gains[delay + ms(5.0) - 1] + 20.0).abs() < 0.1, "{}", gains[delay + ms(5.0) - 1]);
+        assert_eq!(gains[delay + ms(10.0)], 0.0);
         // The release starts once the detector lets go, and takes the release time.
         let start = gains.iter().rposition(|&g| g == 0.0).unwrap();
         assert!((gains[start + ms(50.0)] + 20.0).abs() < 0.1);
@@ -623,9 +691,8 @@ mod tests {
             lookahead_ms: 5.0,
             ..Settings::default()
         };
-        assert_eq!(gate.latency_for(&settings), 240);
         gate.set(&settings);
-        assert_eq!(gate.latency(), 240);
+        assert_eq!(gate.latency(), 480);
         let start = 1000;
         let mut out = Vec::new();
         for i in 0..2000 {
@@ -635,8 +702,8 @@ mod tests {
             out.push(audio[0]);
         }
         // Nothing before the delayed transient, and the gate is already fully open when it lands.
-        assert!(out[..start + 240].iter().all(|&y| y == 0.0));
-        assert_eq!(out[start + 240], 0.5);
+        assert!(out[..start + 480].iter().all(|&y| y == 0.0));
+        assert_eq!(out[start + 480], 0.5);
     }
 
     #[test]
@@ -688,6 +755,38 @@ mod tests {
             opened |= gate.process(&mut [x], &[x]).open;
         }
         assert!(!opened);
+    }
+
+    #[test]
+    fn the_latency_is_the_same_whatever_the_controls_do() {
+        let mut gate = Gate::new(SR);
+        for (lookahead_ms, listen) in [(0.0, false), (10.0, false), (3.0, true)] {
+            gate.set(&Settings { lookahead_ms, listen, ..fast() });
+            assert_eq!(gate.latency(), ms(MAX_LOOKAHEAD_MS));
+        }
+    }
+
+    /// Whether mains hum with a second harmonic lets the gate close again after a loud tone.
+    fn open_after_the_tone(mains: Mains, hz: f32) -> bool {
+        let mut gate = Gate::new(SR);
+        gate.set(&Settings { threshold_db: -45.0, mains, ..fast() });
+        let mut open = false;
+        for i in 0..ms(1000.0) {
+            let t = i as f32 / SR;
+            let hum = amp(-42.0)
+                * ((std::f32::consts::TAU * hz * t).sin() + 0.3 * (std::f32::consts::TAU * 2.0 * hz * t).sin());
+            let tone = if i < ms(200.0) { sine(-6.0, i) } else { 0.0 };
+            open = gate.process(&mut [hum + tone], &[hum + tone]).open;
+        }
+        open
+    }
+
+    #[test]
+    fn the_mains_filter_lets_the_gate_close_over_hum() {
+        for (mains, hz) in [(Mains::Fifty, 50.0), (Mains::Sixty, 60.0)] {
+            assert!(open_after_the_tone(Mains::Off, hz), "{hz} Hz hum should hold it open unfiltered");
+            assert!(!open_after_the_tone(mains, hz), "{hz} Hz hum still holds it open");
+        }
     }
 
     #[test]
