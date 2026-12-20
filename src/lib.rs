@@ -154,6 +154,31 @@ fn format_range(db: f32) -> String {
     }
 }
 
+/// Reads what `format_range` writes, and a bare number.
+fn parse_range(text: &str) -> Option<f32> {
+    let text = text.trim().trim_end_matches("dB").trim();
+    if text.eq_ignore_ascii_case("-inf") {
+        Some(RANGE_MIN_DB)
+    } else {
+        text.parse().ok()
+    }
+}
+
+/// Reads what `format_hz` writes: Off, "800 Hz" or "1.50 kHz".
+fn parse_hz(off: f32) -> Arc<dyn Fn(&str) -> Option<f32> + Send + Sync> {
+    Arc::new(move |text| {
+        let text = text.trim();
+        if text.eq_ignore_ascii_case("off") {
+            return Some(off);
+        }
+        let lower = text.to_ascii_lowercase();
+        match lower.strip_suffix("khz") {
+            Some(khz) => khz.trim().parse::<f32>().ok().map(|k| k * 1000.0),
+            None => lower.trim_end_matches("hz").trim().parse().ok(),
+        }
+    })
+}
+
 fn format_hz(off: f32) -> Arc<dyn Fn(f32) -> String + Send + Sync> {
     Arc::new(move |hz| {
         if hz == off {
@@ -204,14 +229,16 @@ impl Default for GateParams {
                 FloatRange::Skewed { min: RANGE_MIN_DB, max: 0.0, factor: FloatRange::skew_factor(1.0) },
             )
             .with_step_size(0.1)
-            .with_value_to_string(Arc::new(format_range)),
+            .with_value_to_string(Arc::new(format_range))
+            .with_string_to_value(Arc::new(parse_range)),
             ratio: FloatParam::new(
                 "Ratio",
                 2.0,
                 FloatRange::Skewed { min: 1.0, max: 20.0, factor: FloatRange::skew_factor(-1.5) },
             )
             .with_step_size(0.01)
-            .with_value_to_string(Arc::new(|r| format!("1:{r:.2}"))),
+            .with_value_to_string(Arc::new(|r| format!("1:{r:.2}")))
+            .with_string_to_value(Arc::new(|s| s.trim().trim_start_matches("1:").parse().ok())),
             attack: time("Attack", 1.0, 0.0, 100.0),
             hold: time("Hold", 20.0, 0.0, 1000.0),
             release: time("Release", 100.0, 1.0, 2000.0),
@@ -225,14 +252,16 @@ impl Default for GateParams {
                 FloatRange::Skewed { min: HPF_OFF_HZ, max: 4000.0, factor: FloatRange::skew_factor(-2.0) },
             )
             .with_step_size(1.0)
-            .with_value_to_string(format_hz(HPF_OFF_HZ)),
+            .with_value_to_string(format_hz(HPF_OFF_HZ))
+            .with_string_to_value(parse_hz(HPF_OFF_HZ)),
             sc_lpf: FloatParam::new(
                 "Sidechain Low-Pass",
                 LPF_OFF_HZ,
                 FloatRange::Skewed { min: 200.0, max: LPF_OFF_HZ, factor: FloatRange::skew_factor(-2.0) },
             )
             .with_step_size(1.0)
-            .with_value_to_string(format_hz(LPF_OFF_HZ)),
+            .with_value_to_string(format_hz(LPF_OFF_HZ))
+            .with_string_to_value(parse_hz(LPF_OFF_HZ)),
             sc_mains: EnumParam::new("Mains Filter", Mains::Off),
             listen: BoolParam::new("Listen to Sidechain", false),
             flip: BoolParam::new("Flip", false),
@@ -626,6 +655,26 @@ mod tests {
         }
         set_plain(&params.threshold, -33.3);
         assert!(presets::current(&params).is_none());
+    }
+
+    /// clap-validator's `param-conversions`: every parameter reads back what it shows.
+    #[test]
+    fn every_parameter_reads_back_its_own_text() {
+        let params = GateParams::default();
+        for (id, ptr, _) in params.param_map() {
+            for step in 0..=200 {
+                let normalized = step as f32 / 200.0;
+                // SAFETY: the parameters outlive the call.
+                let (text, back) = unsafe {
+                    let text = ptr.normalized_value_to_string(normalized, true);
+                    (text.clone(), ptr.string_to_normalized_value(&text))
+                };
+                let back = back.unwrap_or_else(|| panic!("{id}: can't read back {text:?}"));
+                // Shown values are rounded, so compare what they show.
+                let again = unsafe { ptr.normalized_value_to_string(back, true) };
+                assert_eq!(again, text, "{id}");
+            }
+        }
     }
 
     #[test]
